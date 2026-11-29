@@ -616,11 +616,54 @@ app.get('/api/my/games', async (c) => {
   return c.json({ games: results ?? [] });
 });
 
+async function withEdgeCache(
+  c: Context<{ Bindings: Bindings }>,
+  producer: () => Promise<Response>
+): Promise<Response> {
+  const cache = (caches as unknown as { default?: Cache }).default;
+  if (!cache) {
+    return producer();
+  }
+  const cacheKey = new Request(c.req.url, { method: 'GET' });
+  const hit = await cache.match(cacheKey);
+  if (hit) {
+    return hit;
+  }
+  const res = await producer();
+  if (res.ok) {
+    const toCache = res.clone();
+    try {
+      c.executionCtx.waitUntil(cache.put(cacheKey, toCache));
+    } catch {
+      await cache.put(cacheKey, toCache);
+    }
+  }
+  return res;
+}
+
+async function purgeGamesFeedCache(c: Context<{ Bindings: Bindings }>) {
+  const cache = (caches as unknown as { default?: Cache }).default;
+  if (!cache) return;
+  const feedUrl = new URL('/api/games', c.req.url).toString();
+  try {
+    c.executionCtx.waitUntil(cache.delete(new Request(feedUrl, { method: 'GET' })));
+  } catch {
+    await cache.delete(new Request(feedUrl, { method: 'GET' }));
+  }
+}
+
 app.get('/api/games', async (c) => {
-  const { results } = await c.env.DB.prepare(
-    `${GAME_SELECT_SQL} ORDER BY g.id DESC LIMIT 100`
-  ).all<GameRow>();
-  return c.json({ games: results ?? [] });
+  return withEdgeCache(c, async () => {
+    const { results } = await c.env.DB.prepare(
+      `${GAME_SELECT_SQL} ORDER BY g.id DESC LIMIT 100`
+    ).all<GameRow>();
+    return new Response(JSON.stringify({ games: results ?? [] }), {
+      headers: {
+        'Content-Type': 'application/json; charset=utf-8',
+        'Cache-Control': 'public, max-age=15',
+      },
+    });
+  });
 });
 
 app.get('/api/games/:slug', async (c) => {
@@ -729,6 +772,7 @@ app.post('/api/games', async (c) => {
     .bind(gameId)
     .first<GameRow>();
 
+  await purgeGamesFeedCache(c);
   return c.json({ game: created }, 201);
 });
 
@@ -832,6 +876,7 @@ app.patch('/api/games/:slug', async (c) => {
     .bind(game.id)
     .first<GameRow>();
 
+  await purgeGamesFeedCache(c);
   return c.json({ game: updated });
 });
 
@@ -881,32 +926,35 @@ app.post('/api/games/:slug/thumbnail', async (c) => {
     .bind(game.id)
     .first<GameRow>();
 
+  await purgeGamesFeedCache(c);
   return c.json({ game: updated });
 });
 
 app.get('/api/thumbnails/:slug', async (c) => {
-  const slug = c.req.param('slug');
-  const game = await c.env.DB.prepare(
-    'SELECT thumbnail_key FROM games WHERE slug = ?'
-  )
-    .bind(slug)
-    .first<{ thumbnail_key: string }>();
+  return withEdgeCache(c, async () => {
+    const slug = c.req.param('slug');
+    const game = await c.env.DB.prepare(
+      'SELECT thumbnail_key FROM games WHERE slug = ?'
+    )
+      .bind(slug)
+      .first<{ thumbnail_key: string }>();
 
-  if (!game?.thumbnail_key) {
-    return c.text('Not found', 404);
-  }
+    if (!game?.thumbnail_key) {
+      return c.text('Not found', 404);
+    }
 
-  const object = await c.env.GAMES_BUCKET.get(game.thumbnail_key);
-  if (!object) {
-    return c.text('Not found', 404);
-  }
+    const object = await c.env.GAMES_BUCKET.get(game.thumbnail_key);
+    if (!object) {
+      return c.text('Not found', 404);
+    }
 
-  const headers = new Headers();
-  headers.set('Content-Type', object.httpMetadata?.contentType || 'image/png');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Content-Security-Policy', "default-src 'none'");
-  headers.set('Cache-Control', 'public, max-age=86400');
-  return new Response(object.body, { headers });
+    const headers = new Headers();
+    headers.set('Content-Type', object.httpMetadata?.contentType || 'image/png');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Content-Security-Policy', "default-src 'none'");
+    headers.set('Cache-Control', 'public, max-age=86400');
+    return new Response(object.body, { headers });
+  });
 });
 
 app.get('/api/games/:slug/download', async (c) => {
@@ -1301,6 +1349,7 @@ app.delete('/api/admin/games/:slug', async (c) => {
     return c.json({ error: 'Game not found' }, 404);
   }
   await deleteGameAndAssets(c.env.DB, c.env.GAMES_BUCKET, game.id, slug, game.thumbnail_key);
+  await purgeGamesFeedCache(c);
   return c.json({ ok: true });
 });
 
@@ -1472,44 +1521,46 @@ app.get('/sdk.js', () => {
 });
 
 app.get('/sandbox/:slug/*', async (c) => {
-  const slug = c.req.param('slug');
-  const prefix = `/sandbox/${slug}/`;
-  const reqPath = new URL(c.req.url).pathname;
-  const rawSubPath = reqPath.startsWith(prefix) ? reqPath.slice(prefix.length) : '';
-  const subPath = normalizePath(rawSubPath || 'index.html');
+  return withEdgeCache(c, async () => {
+    const slug = c.req.param('slug');
+    const prefix = `/sandbox/${slug}/`;
+    const reqPath = new URL(c.req.url).pathname;
+    const rawSubPath = reqPath.startsWith(prefix) ? reqPath.slice(prefix.length) : '';
+    const subPath = normalizePath(rawSubPath || 'index.html');
 
-  if (!subPath) {
-    return c.text('Invalid path', 400);
-  }
+    if (!subPath) {
+      return c.text('Invalid path', 400);
+    }
 
-  const game = await c.env.DB.prepare('SELECT version FROM games WHERE slug = ?')
-    .bind(slug)
-    .first<{ version: number }>();
+    const game = await c.env.DB.prepare('SELECT version FROM games WHERE slug = ?')
+      .bind(slug)
+      .first<{ version: number }>();
 
-  const ver = game?.version ?? 1;
-  let object = await c.env.GAMES_BUCKET.get(`games/${slug}/v${ver}/${subPath}`);
-  if (!object && ver === 1) {
-    object = await c.env.GAMES_BUCKET.get(`games/${slug}/${subPath}`);
-  }
+    const ver = game?.version ?? 1;
+    let object = await c.env.GAMES_BUCKET.get(`games/${slug}/v${ver}/${subPath}`);
+    if (!object && ver === 1) {
+      object = await c.env.GAMES_BUCKET.get(`games/${slug}/${subPath}`);
+    }
 
-  if (!object) {
-    return c.text('Not found', 404);
-  }
+    if (!object) {
+      return c.text('Not found', 404);
+    }
 
-  const headers = new Headers();
-  headers.set(
-    'Content-Type',
-    object.httpMetadata?.contentType || getMimeType(subPath)
-  );
-  headers.set(
-    'Content-Security-Policy',
-    "sandbox allow-scripts allow-pointer-lock allow-modals; frame-ancestors 'self'"
-  );
-  headers.set('Access-Control-Allow-Origin', '*');
-  headers.set('X-Content-Type-Options', 'nosniff');
-  headers.set('Cache-Control', 'public, max-age=3600');
+    const headers = new Headers();
+    headers.set(
+      'Content-Type',
+      object.httpMetadata?.contentType || getMimeType(subPath)
+    );
+    headers.set(
+      'Content-Security-Policy',
+      "sandbox allow-scripts allow-pointer-lock allow-modals; frame-ancestors 'self'"
+    );
+    headers.set('Access-Control-Allow-Origin', '*');
+    headers.set('X-Content-Type-Options', 'nosniff');
+    headers.set('Cache-Control', 'public, max-age=3600');
 
-  return new Response(object.body, { headers });
+    return new Response(object.body, { headers });
+  });
 });
 
 export default app;
