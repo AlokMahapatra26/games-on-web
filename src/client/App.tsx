@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { unzipSync } from 'fflate';
-import { Download, Gamepad2, LogOut, MessageSquare, Moon, Pencil, Play, Plus, Sun, ThumbsDown, ThumbsUp, Trash2, Upload, User as UserIcon } from 'lucide-react';
+import { Download, Gamepad2, LogOut, MessageSquare, Moon, Pencil, Play, Plus, RefreshCw, Shield, Sun, ThumbsDown, ThumbsUp, Trash2, Upload, User as UserIcon } from 'lucide-react';
 
 type User = {
   id: number;
@@ -224,8 +224,17 @@ export default function App() {
           <AuthPage mode="login" turnstileSiteKey={turnstileSiteKey} onAuth={(u) => { setUser(u); navigate('/'); }} />
         ) : path === '/signup' ? (
           <AuthPage mode="signup" turnstileSiteKey={turnstileSiteKey} onAuth={(u) => { setUser(u); navigate('/'); }} />
+        ) : path === '/admin' ? (
+          <AdminPage />
         ) : path === '/profile' ? (
-          <ProfilePage user={user} authLoaded={authLoaded} />
+          <ProfilePage
+            user={user}
+            authLoaded={authLoaded}
+            onAccountDeleted={() => {
+              setUser(null);
+              navigate('/');
+            }}
+          />
         ) : path === '/publish' ? (
           <PublishPage user={user} authLoaded={authLoaded} turnstileSiteKey={turnstileSiteKey} />
         ) : playMatch ? (
@@ -308,22 +317,27 @@ function TurnstileWidget({
   return <div ref={containerRef} style={{ marginBottom: 14 }} />;
 }
 
-function GameThumbnail({ game }: { game: Game }) {
-  if (game.thumbnail_key) {
-    return (
-      <div className="card-thumb-wrap">
+function GameThumbnail({ game, showHoverPlay }: { game: Game; showHoverPlay?: boolean }) {
+  return (
+    <div className={`card-thumb-wrap${game.thumbnail_key ? '' : ' card-thumb-empty'}`}>
+      {game.thumbnail_key ? (
         <img
           className="card-thumb"
           src={`/api/thumbnails/${encodeURIComponent(game.slug)}?k=${encodeURIComponent(game.thumbnail_key)}`}
           alt={game.title}
           loading="lazy"
         />
-      </div>
-    );
-  }
-  return (
-    <div className="card-thumb-wrap card-thumb-empty">
-      <Gamepad2 size={28} />
+      ) : (
+        <Gamepad2 size={28} />
+      )}
+      <span className="thumb-version">v{game.version}</span>
+      {showHoverPlay && (
+        <div className="thumb-play-overlay" aria-hidden="true">
+          <span className="thumb-play-pill">
+            <Play size={14} fill="currentColor" /> Play
+          </span>
+        </div>
+      )}
     </div>
   );
 }
@@ -364,40 +378,42 @@ function HomePage({ user }: { user: User | null }) {
       ) : (
         <div className="grid">
           {games.map((g) => (
-            <div key={g.id} className="card">
-              <GameThumbnail game={g} />
+            <a
+              key={g.id}
+              href={`/play/${g.slug}`}
+              className="card card-interactive"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate(`/play/${g.slug}`);
+              }}
+            >
+              <GameThumbnail game={g} showHoverPlay />
               <div className="card-body">
                 <div>
-                  <div className="card-top-row">
-                    <h2 className="card-title">{g.title}</h2>
-                    <span className="badge">v{g.version}</span>
-                  </div>
-                  <div className="card-meta">by {g.creator}</div>
+                  <h2 className="card-title">{g.title}</h2>
                   {g.description && <p className="card-desc">{g.description}</p>}
-                  <div className="card-stats">
+                </div>
+                <div className="card-footer">
+                  <span className="card-author">
+                    <span className="author-dot">
+                      {g.creator.slice(0, 1).toUpperCase()}
+                    </span>
+                    {g.creator}
+                  </span>
+                  <div className="card-stats" style={{ marginTop: 0 }}>
                     <span className="stat-item">
-                      <ThumbsUp size={14} /> {g.likes_count}
+                      <ThumbsUp size={13} /> {g.likes_count}
                     </span>
                     <span className="stat-item">
-                      <ThumbsDown size={14} /> {g.dislikes_count}
+                      <ThumbsDown size={13} /> {g.dislikes_count}
                     </span>
                     <span className="stat-item">
-                      <MessageSquare size={14} /> {g.comments_count}
+                      <MessageSquare size={13} /> {g.comments_count}
                     </span>
                   </div>
                 </div>
-                <a
-                  href={`/play/${g.slug}`}
-                  className="btn btn-red"
-                  onClick={(e) => {
-                    e.preventDefault();
-                    navigate(`/play/${g.slug}`);
-                  }}
-                >
-                  Play
-                </a>
               </div>
-            </div>
+            </a>
           ))}
         </div>
       )}
@@ -777,6 +793,21 @@ function PublishPage({
         >
           {submitting ? 'Publishing...' : 'Publish Game'}
         </button>
+
+        <div
+          className="muted"
+          style={{
+            marginTop: 18,
+            paddingTop: 14,
+            borderTop: '1px solid var(--hairline-soft)',
+            fontSize: 12,
+          }}
+        >
+          <strong>Optional Cloud Saves:</strong> Include{' '}
+          <code style={{ fontFamily: 'var(--font-mono)' }}>&lt;script src="/sdk.js"&gt;&lt;/script&gt;</code>{' '}
+          and call <code style={{ fontFamily: 'var(--font-mono)' }}>GamesOnWeb.save(state)</code> /{' '}
+          <code style={{ fontFamily: 'var(--font-mono)' }}>await GamesOnWeb.load()</code>.
+        </div>
       </form>
     </div>
   );
@@ -785,12 +816,15 @@ function PublishPage({
 function ProfilePage({
   user,
   authLoaded,
+  onAccountDeleted,
 }: {
   user: User | null;
   authLoaded: boolean;
+  onAccountDeleted: () => void;
 }) {
   const [games, setGames] = useState<Game[]>([]);
   const [loading, setLoading] = useState(true);
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
   const [editingGame, setEditingGame] = useState<Game | null>(null);
   const [editTitle, setEditTitle] = useState('');
@@ -867,6 +901,25 @@ function ProfilePage({
       setUpdateError(err instanceof Error ? err.message : 'Update failed.');
     } finally {
       setUpdating(false);
+    }
+  }
+
+  async function handleDeleteAccount() {
+    if (
+      !window.confirm(
+        'Delete your account and all your published games? This cannot be undone.'
+      )
+    ) {
+      return;
+    }
+    setDeletingAccount(true);
+    try {
+      const res = await fetch('/api/auth/me', { method: 'DELETE' });
+      if (res.ok) {
+        onAccountDeleted();
+      }
+    } finally {
+      setDeletingAccount(false);
     }
   }
 
@@ -979,9 +1032,19 @@ function ProfilePage({
         <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.02em' }}>
           Your Published Games
         </h2>
-        <button className="btn btn-red" onClick={() => navigate('/publish')}>
-          <Plus size={15} /> Publish New
-        </button>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button
+            className="btn btn-outline"
+            style={{ color: 'var(--error)', borderColor: 'var(--error-border)' }}
+            disabled={deletingAccount}
+            onClick={handleDeleteAccount}
+          >
+            <Trash2 size={14} /> {deletingAccount ? 'Deleting...' : 'Delete Profile'}
+          </button>
+          <button className="btn btn-red" onClick={() => navigate('/publish')}>
+            <Plus size={15} /> Publish New
+          </button>
+        </div>
       </div>
 
       {editingGame && (
@@ -1345,6 +1408,88 @@ function PlayPage({ slug, user }: { slug: string; user: User | null }) {
     }
   }
 
+  useEffect(() => {
+    function onMessage(event: MessageEvent) {
+      if (!frameRef.current || event.source !== frameRef.current.contentWindow) {
+        return;
+      }
+      const msg = event.data as { type?: string; requestId?: string; data?: unknown } | null;
+      if (!msg || typeof msg !== 'object' || !msg.type) return;
+
+      const reply = (payload: Record<string, unknown>) => {
+        frameRef.current?.contentWindow?.postMessage(
+          { ...payload, requestId: msg.requestId },
+          '*'
+        );
+      };
+
+      const localKey = `gow_save:${slug}`;
+
+      if (msg.type === 'GOW_LOAD') {
+        if (!user) {
+          let localData: unknown = null;
+          try {
+            const raw = localStorage.getItem(localKey);
+            localData = raw ? JSON.parse(raw) : null;
+          } catch {
+            localData = null;
+          }
+          reply({ type: 'GOW_LOADED', ok: true, data: localData });
+          return;
+        }
+        fetch(`/api/games/${encodeURIComponent(slug)}/save`)
+          .then((r) => (r.ok ? (r.json() as Promise<{ data?: unknown }>) : { data: null }))
+          .then((res) => reply({ type: 'GOW_LOADED', ok: true, data: res.data ?? null }))
+          .catch(() => reply({ type: 'GOW_LOADED', ok: false, data: null }));
+      } else if (msg.type === 'GOW_SAVE') {
+        const serialized = JSON.stringify(msg.data ?? null);
+        if (serialized.length > 65536) {
+          reply({ type: 'GOW_SAVED', ok: false });
+          return;
+        }
+        if (!user) {
+          try {
+            localStorage.setItem(localKey, serialized);
+            reply({ type: 'GOW_SAVED', ok: true });
+          } catch {
+            reply({ type: 'GOW_SAVED', ok: false });
+          }
+          return;
+        }
+        fetch(`/api/games/${encodeURIComponent(slug)}/save`, {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ data: msg.data ?? null }),
+        })
+          .then((r) => reply({ type: 'GOW_SAVED', ok: r.ok }))
+          .catch(() => reply({ type: 'GOW_SAVED', ok: false }));
+      } else if (msg.type === 'GOW_CLEAR') {
+        if (!user) {
+          localStorage.removeItem(localKey);
+          reply({ type: 'GOW_CLEARED', ok: true });
+          return;
+        }
+        fetch(`/api/games/${encodeURIComponent(slug)}/save`, { method: 'DELETE' })
+          .then((r) => reply({ type: 'GOW_CLEARED', ok: r.ok }))
+          .catch(() => reply({ type: 'GOW_CLEARED', ok: false }));
+      }
+    }
+
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [slug, user]);
+
+  async function handleResetSave() {
+    if (!window.confirm('Reset your saved progress for this game?')) return;
+    localStorage.removeItem(`gow_save:${slug}`);
+    if (user) {
+      await fetch(`/api/games/${encodeURIComponent(slug)}/save`, { method: 'DELETE' });
+    }
+    if (frameRef.current && game) {
+      frameRef.current.src = `/sandbox/${game.slug}/${game.entry_file}?v=${game.version}&t=${Date.now()}`;
+    }
+  }
+
   if (notFound) {
     return (
       <div className="empty-box">
@@ -1393,19 +1538,30 @@ function PlayPage({ slug, user }: { slug: string; user: User | null }) {
         />
       </div>
 
-      <div className="vote-bar">
-        <button
-          className={`btn ${userVote === 1 ? 'btn-red' : 'btn-outline'}`}
-          onClick={() => handleVote(1)}
-        >
-          <ThumbsUp size={15} /> Like ({game.likes_count})
-        </button>
-        <button
-          className={`btn ${userVote === -1 ? 'btn-red' : 'btn-outline'}`}
-          onClick={() => handleVote(-1)}
-        >
-          <ThumbsDown size={15} /> Dislike ({game.dislikes_count})
-        </button>
+      <div className="vote-bar" style={{ justifyContent: 'space-between', flexWrap: 'wrap', alignItems: 'center' }}>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button
+            className={`btn ${userVote === 1 ? 'btn-red' : 'btn-outline'}`}
+            onClick={() => handleVote(1)}
+          >
+            <ThumbsUp size={15} /> Like ({game.likes_count})
+          </button>
+          <button
+            className={`btn ${userVote === -1 ? 'btn-red' : 'btn-outline'}`}
+            onClick={() => handleVote(-1)}
+          >
+            <ThumbsDown size={15} /> Dislike ({game.dislikes_count})
+          </button>
+        </div>
+
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span className="muted" style={{ fontSize: 12 }}>
+            {user ? 'Cloud saves enabled' : 'Local saves (log in to sync)'}
+          </span>
+          <button className="btn btn-outline" onClick={handleResetSave}>
+            Reset Progress
+          </button>
+        </div>
       </div>
 
       <div className="play-sections">
@@ -1504,6 +1660,435 @@ function PlayPage({ slug, user }: { slug: string; user: User | null }) {
           )}
         </section>
       </div>
+    </div>
+  );
+}
+
+type AdminOverview = {
+  stats: {
+    total_users: number;
+    total_games: number;
+    active_sessions: number;
+    total_votes: number;
+    total_comments: number;
+    total_versions: number;
+  };
+  users: {
+    id: number;
+    username: string;
+    email: string;
+    created_at: string;
+    games_count: number;
+    comments_count: number;
+  }[];
+  games: Game[];
+  comments: (Comment & { game_slug: string; game_title: string })[];
+  versions: (Version & { game_slug: string; game_title: string })[];
+  rateLimits: { key: string; count: number; reset_at: number }[];
+};
+
+function AdminPage() {
+  const [checked, setChecked] = useState(false);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [adminEmail, setAdminEmail] = useState<string | null>(null);
+  const [email, setEmail] = useState('');
+  const [password, setPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [loggingIn, setLoggingIn] = useState(false);
+
+  const [overview, setOverview] = useState<AdminOverview | null>(null);
+  const [loadingOverview, setLoadingOverview] = useState(false);
+  const [tab, setTab] = useState<'games' | 'users' | 'comments' | 'versions' | 'ratelimits'>('games');
+
+  async function loadOverview() {
+    setLoadingOverview(true);
+    try {
+      const res = await fetch('/api/admin/overview');
+      if (res.ok) {
+        setOverview((await res.json()) as AdminOverview);
+      }
+    } finally {
+      setLoadingOverview(false);
+    }
+  }
+
+  useEffect(() => {
+    fetch('/api/admin/me')
+      .then((r) => r.json() as Promise<{ isAdmin: boolean; email: string | null }>)
+      .then((data) => {
+        setIsAdmin(data.isAdmin);
+        setAdminEmail(data.email);
+        if (data.isAdmin) loadOverview();
+      })
+      .finally(() => setChecked(true));
+  }, []);
+
+  async function handleLogin(e: React.FormEvent) {
+    e.preventDefault();
+    setLoginError('');
+    setLoggingIn(true);
+    try {
+      const res = await fetch('/api/admin/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email, password }),
+      });
+      const data = (await res.json()) as { isAdmin?: boolean; email?: string; error?: string };
+      if (!res.ok || !data.isAdmin) {
+        throw new Error(data.error || 'Invalid credentials.');
+      }
+      setIsAdmin(true);
+      setAdminEmail(data.email ?? email);
+      setPassword('');
+      loadOverview();
+    } catch (err) {
+      setLoginError(err instanceof Error ? err.message : 'Login failed.');
+    } finally {
+      setLoggingIn(false);
+    }
+  }
+
+  async function handleLogout() {
+    await fetch('/api/admin/logout', { method: 'POST' });
+    setIsAdmin(false);
+    setOverview(null);
+  }
+
+  async function deleteGame(slug: string, title: string) {
+    if (!window.confirm(`Delete game "${title}"?`)) return;
+    const res = await fetch(`/api/admin/games/${encodeURIComponent(slug)}`, { method: 'DELETE' });
+    if (res.ok) loadOverview();
+  }
+
+  async function deleteComment(id: number) {
+    if (!window.confirm('Delete this comment?')) return;
+    const res = await fetch(`/api/admin/comments/${id}`, { method: 'DELETE' });
+    if (res.ok) loadOverview();
+  }
+
+  async function deleteUser(id: number, username: string) {
+    if (!window.confirm(`Delete user @${username} and all their games?`)) return;
+    const res = await fetch(`/api/admin/users/${id}`, { method: 'DELETE' });
+    if (res.ok) loadOverview();
+  }
+
+  if (!checked) {
+    return <p className="muted">Loading...</p>;
+  }
+
+  if (!isAdmin) {
+    return (
+      <div className="form-card">
+        <div className="page-header" style={{ marginBottom: 18 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Shield size={20} />
+            <h1 className="page-title" style={{ fontSize: 22 }}>Admin Login</h1>
+          </div>
+        </div>
+
+        {loginError && <div className="error-box">{loginError}</div>}
+
+        <form onSubmit={handleLogin}>
+          <div className="field">
+            <label className="label" htmlFor="admin-email">Admin Email</label>
+            <input
+              id="admin-email"
+              className="input"
+              type="email"
+              placeholder="admin@gamesonweb.local"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label className="label" htmlFor="admin-password">Admin Password</label>
+            <input
+              id="admin-password"
+              className="input"
+              type="password"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              required
+            />
+          </div>
+
+          <button type="submit" className="btn btn-red" style={{ width: '100%' }} disabled={loggingIn}>
+            {loggingIn ? 'Signing in...' : 'Sign In to Admin'}
+          </button>
+        </form>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div className="page-header">
+        <div>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Shield size={20} />
+            <h1 className="page-title" style={{ fontSize: 24 }}>Admin Monitor</h1>
+          </div>
+          {adminEmail && <div className="muted">{adminEmail}</div>}
+        </div>
+        <div style={{ display: 'flex', gap: 8 }}>
+          <button
+            className="btn btn-outline btn-icon"
+            onClick={loadOverview}
+            title="Refresh"
+            aria-label="Refresh"
+            disabled={loadingOverview}
+          >
+            <RefreshCw size={15} />
+          </button>
+          <button className="btn btn-outline" onClick={handleLogout}>
+            Log out
+          </button>
+        </div>
+      </div>
+
+      {overview && (
+        <>
+          <div className="admin-stats-grid">
+            <div className="admin-stat-card">
+              <div className="admin-stat-val">{overview.stats.total_users}</div>
+              <div className="admin-stat-label">Users</div>
+            </div>
+            <div className="admin-stat-card">
+              <div className="admin-stat-val">{overview.stats.total_games}</div>
+              <div className="admin-stat-label">Games</div>
+            </div>
+            <div className="admin-stat-card">
+              <div className="admin-stat-val">{overview.stats.active_sessions}</div>
+              <div className="admin-stat-label">Active Sessions</div>
+            </div>
+            <div className="admin-stat-card">
+              <div className="admin-stat-val">{overview.stats.total_votes}</div>
+              <div className="admin-stat-label">Votes</div>
+            </div>
+            <div className="admin-stat-card">
+              <div className="admin-stat-val">{overview.stats.total_comments}</div>
+              <div className="admin-stat-label">Comments</div>
+            </div>
+            <div className="admin-stat-card">
+              <div className="admin-stat-val">{overview.stats.total_versions}</div>
+              <div className="admin-stat-label">Versions</div>
+            </div>
+          </div>
+
+          <div className="admin-tabs">
+            {(
+              [
+                ['games', `Games (${overview.games.length})`],
+                ['users', `Users (${overview.users.length})`],
+                ['comments', `Comments (${overview.comments.length})`],
+                ['versions', `Versions (${overview.versions.length})`],
+                ['ratelimits', `Rate Limits (${overview.rateLimits.length})`],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                className={`btn ${tab === key ? 'btn-red' : 'btn-outline'}`}
+                onClick={() => setTab(key)}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          {tab === 'games' && (
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Game</th>
+                    <th>Creator</th>
+                    <th>Version</th>
+                    <th>Engagement</th>
+                    <th>Created</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.games.map((g) => (
+                    <tr key={g.id}>
+                      <td>
+                        <strong>{g.title}</strong>
+                        <div className="muted" style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
+                          /{g.slug}
+                        </div>
+                      </td>
+                      <td>@{g.creator}</td>
+                      <td><span className="badge">v{g.version}</span></td>
+                      <td>
+                        <div className="card-stats" style={{ marginTop: 0 }}>
+                          <span className="stat-item"><ThumbsUp size={13} /> {g.likes_count}</span>
+                          <span className="stat-item"><ThumbsDown size={13} /> {g.dislikes_count}</span>
+                          <span className="stat-item"><MessageSquare size={13} /> {g.comments_count}</span>
+                        </div>
+                      </td>
+                      <td className="muted">{g.created_at}</td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <a
+                            href={`/play/${g.slug}`}
+                            className="btn btn-outline btn-icon"
+                            title="Play"
+                            onClick={(e) => {
+                              e.preventDefault();
+                              navigate(`/play/${g.slug}`);
+                            }}
+                          >
+                            <Play size={14} />
+                          </a>
+                          <button
+                            className="btn btn-outline btn-icon"
+                            title="Delete game"
+                            onClick={() => deleteGame(g.slug, g.title)}
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {tab === 'users' && (
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>ID</th>
+                    <th>Username</th>
+                    <th>Email</th>
+                    <th>Games</th>
+                    <th>Comments</th>
+                    <th>Joined</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.users.map((u) => (
+                    <tr key={u.id}>
+                      <td>{u.id}</td>
+                      <td><strong>@{u.username}</strong></td>
+                      <td>{u.email}</td>
+                      <td>{u.games_count}</td>
+                      <td>{u.comments_count}</td>
+                      <td className="muted">{u.created_at}</td>
+                      <td>
+                        <button
+                          className="btn btn-outline btn-icon"
+                          title="Delete user"
+                          onClick={() => deleteUser(u.id, u.username)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {tab === 'comments' && (
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>User</th>
+                    <th>Game</th>
+                    <th>Comment</th>
+                    <th>Time</th>
+                    <th>Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.comments.map((c) => (
+                    <tr key={c.id}>
+                      <td><strong>@{c.username}</strong></td>
+                      <td>{c.game_title}</td>
+                      <td>{c.body}</td>
+                      <td className="muted">{c.created_at}</td>
+                      <td>
+                        <button
+                          className="btn btn-outline btn-icon"
+                          title="Delete comment"
+                          onClick={() => deleteComment(c.id)}
+                        >
+                          <Trash2 size={14} />
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {tab === 'versions' && (
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Game</th>
+                    <th>Version</th>
+                    <th>Notes</th>
+                    <th>Time</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.versions.map((v) => (
+                    <tr key={v.id}>
+                      <td><strong>{v.game_title}</strong></td>
+                      <td><span className="badge">v{v.version}</span></td>
+                      <td>{v.notes}</td>
+                      <td className="muted">{v.created_at}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+
+          {tab === 'ratelimits' && (
+            <div className="admin-table-wrap">
+              <table className="admin-table">
+                <thead>
+                  <tr>
+                    <th>Key</th>
+                    <th>Requests</th>
+                    <th>Resets At</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {overview.rateLimits.length === 0 ? (
+                    <tr>
+                      <td colSpan={3} className="muted">No active rate-limit windows.</td>
+                    </tr>
+                  ) : (
+                    overview.rateLimits.map((rl) => (
+                      <tr key={rl.key}>
+                        <td style={{ fontFamily: 'var(--font-mono)' }}>{rl.key}</td>
+                        <td>{rl.count}</td>
+                        <td className="muted">
+                          {new Date(rl.reset_at * 1000).toLocaleTimeString()}
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </>
+      )}
     </div>
   );
 }

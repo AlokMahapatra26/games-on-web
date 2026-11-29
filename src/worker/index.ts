@@ -7,6 +7,8 @@ type Bindings = {
   GAMES_BUCKET: R2Bucket;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET?: string;
+  ADMIN_EMAIL?: string;
+  ADMIN_PASSWORD?: string;
 };
 
 type UserPublic = {
@@ -54,6 +56,7 @@ type VersionRow = {
 };
 
 const SESSION_COOKIE = 'session_id';
+const ADMIN_COOKIE = 'admin_session';
 const SESSION_TTL_DAYS = 30;
 const MAX_GAMES_PER_USER = 20;
 const MAX_VERSIONS_PER_GAME = 20;
@@ -254,6 +257,49 @@ async function checkRateLimit(
   return null;
 }
 
+function constantTimeEqual(a: string, b: string): boolean {
+  const enc = new TextEncoder();
+  const ab = enc.encode(a);
+  const bb = enc.encode(b);
+  if (ab.length !== bb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < ab.length; i++) {
+    diff |= ab[i] ^ bb[i];
+  }
+  return diff === 0;
+}
+
+async function signAdminToken(secret: string, exp: number): Promise<string> {
+  const payload = String(exp);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const sig = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  return `${payload}.${toHex(new Uint8Array(sig))}`;
+}
+
+async function verifyAdminToken(token: string | undefined, secret: string): Promise<boolean> {
+  if (!token || !secret) return false;
+  const [expStr, sigHex] = token.split('.');
+  const exp = Number(expStr);
+  if (!expStr || !sigHex || !Number.isFinite(exp) || exp <= Math.floor(Date.now() / 1000)) {
+    return false;
+  }
+  const expected = await signAdminToken(secret, exp);
+  return constantTimeEqual(token, expected);
+}
+
+async function isAdminAuthenticated(c: Context<{ Bindings: Bindings }>): Promise<boolean> {
+  const secret = c.env.ADMIN_PASSWORD;
+  if (!secret) return false;
+  const token = getCookie(c, ADMIN_COOKIE);
+  return verifyAdminToken(token, secret);
+}
+
 async function verifyTurnstile(
   c: Context<{ Bindings: Bindings }>,
   token: unknown
@@ -430,6 +476,28 @@ app.get('/api/config', (c) => {
 app.get('/api/auth/me', async (c) => {
   const user = await getSessionUser(c);
   return c.json({ user });
+});
+
+app.delete('/api/auth/me', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const { results: userGames } = await c.env.DB.prepare(
+    'SELECT id, slug, thumbnail_key FROM games WHERE user_id = ?'
+  )
+    .bind(user.id)
+    .all<{ id: number; slug: string; thumbnail_key: string }>();
+
+  for (const g of userGames ?? []) {
+    await deleteGameAndAssets(c.env.DB, c.env.GAMES_BUCKET, g.id, g.slug, g.thumbnail_key);
+  }
+
+  await c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(user.id).run();
+  deleteCookie(c, SESSION_COOKIE, { path: '/' });
+
+  return c.json({ ok: true });
 });
 
 app.post('/api/auth/signup', async (c) => {
@@ -1073,6 +1141,334 @@ app.delete('/api/games/:slug', async (c) => {
   }
 
   return c.json({ ok: true });
+});
+
+async function deleteGameAndAssets(
+  db: D1Database,
+  bucket: R2Bucket,
+  gameId: number,
+  slug: string,
+  thumbnailKey: string
+) {
+  await db.prepare('DELETE FROM games WHERE id = ?').bind(gameId).run();
+  if (thumbnailKey) {
+    await bucket.delete(thumbnailKey);
+  }
+  const listed = await bucket.list({ prefix: `games/${slug}/` });
+  if (listed.objects.length > 0) {
+    await bucket.delete(listed.objects.map((o) => o.key));
+  }
+}
+
+app.get('/api/admin/me', async (c) => {
+  const isAdmin = await isAdminAuthenticated(c);
+  return c.json({ isAdmin, email: isAdmin ? c.env.ADMIN_EMAIL ?? null : null });
+});
+
+app.post('/api/admin/login', async (c) => {
+  const limited = await checkRateLimit(c, `admin_login:${getClientIp(c)}`, 5, 900);
+  if (limited) return limited;
+
+  const adminEmail = c.env.ADMIN_EMAIL?.trim().toLowerCase();
+  const adminPassword = c.env.ADMIN_PASSWORD;
+  if (!adminEmail || !adminPassword) {
+    return c.json({ error: 'Admin credentials are not configured on the server.' }, 503);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    email?: string;
+    password?: string;
+  };
+  const email = String(body.email ?? '').trim().toLowerCase();
+  const password = String(body.password ?? '');
+
+  if (!constantTimeEqual(email, adminEmail) || !constantTimeEqual(password, adminPassword)) {
+    return c.json({ error: 'Invalid admin email or password.' }, 401);
+  }
+
+  const exp = Math.floor(Date.now() / 1000) + 86400;
+  const token = await signAdminToken(adminPassword, exp);
+  const isHttps = new URL(c.req.url).protocol === 'https:';
+  setCookie(c, ADMIN_COOKIE, token, {
+    httpOnly: true,
+    sameSite: 'Lax',
+    secure: isHttps,
+    path: '/',
+    maxAge: 86400,
+  });
+
+  return c.json({ isAdmin: true, email: adminEmail });
+});
+
+app.post('/api/admin/logout', (c) => {
+  deleteCookie(c, ADMIN_COOKIE, { path: '/' });
+  return c.json({ ok: true });
+});
+
+app.get('/api/admin/overview', async (c) => {
+  if (!(await isAdminAuthenticated(c))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const now = Math.floor(Date.now() / 1000);
+  const [
+    countsRow,
+    { results: users },
+    { results: games },
+    { results: comments },
+    { results: versions },
+    { results: rateLimits },
+  ] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT
+        (SELECT COUNT(*) FROM users) AS total_users,
+        (SELECT COUNT(*) FROM games) AS total_games,
+        (SELECT COUNT(*) FROM sessions WHERE expires_at > datetime('now')) AS active_sessions,
+        (SELECT COUNT(*) FROM game_votes) AS total_votes,
+        (SELECT COUNT(*) FROM game_comments) AS total_comments,
+        (SELECT COUNT(*) FROM game_versions) AS total_versions`
+    ).first<{
+      total_users: number;
+      total_games: number;
+      active_sessions: number;
+      total_votes: number;
+      total_comments: number;
+      total_versions: number;
+    }>(),
+    c.env.DB.prepare(
+      `SELECT
+         u.id, u.username, u.email, u.created_at,
+         COALESCE((SELECT COUNT(*) FROM games g WHERE g.user_id = u.id), 0) AS games_count,
+         COALESCE((SELECT COUNT(*) FROM game_comments c WHERE c.user_id = u.id), 0) AS comments_count
+       FROM users u
+       ORDER BY u.id DESC LIMIT 100`
+    ).all(),
+    c.env.DB.prepare(`${GAME_SELECT_SQL} ORDER BY g.id DESC LIMIT 100`).all<GameRow>(),
+    c.env.DB.prepare(
+      `SELECT
+         c.id, c.game_id, c.user_id, c.username, c.body, c.created_at,
+         g.slug AS game_slug, g.title AS game_title
+       FROM game_comments c
+       JOIN games g ON g.id = c.game_id
+       ORDER BY c.id DESC LIMIT 100`
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT
+         v.id, v.game_id, v.version, v.notes, v.created_at,
+         g.slug AS game_slug, g.title AS game_title
+       FROM game_versions v
+       JOIN games g ON g.id = v.game_id
+       ORDER BY v.id DESC LIMIT 50`
+    ).all(),
+    c.env.DB.prepare(
+      `SELECT key, count, reset_at
+       FROM rate_limits
+       WHERE reset_at > ?
+       ORDER BY reset_at DESC LIMIT 50`
+    )
+      .bind(now)
+      .all(),
+  ]);
+
+  return c.json({
+    stats: countsRow ?? {
+      total_users: 0,
+      total_games: 0,
+      active_sessions: 0,
+      total_votes: 0,
+      total_comments: 0,
+      total_versions: 0,
+    },
+    users: users ?? [],
+    games: games ?? [],
+    comments: comments ?? [],
+    versions: versions ?? [],
+    rateLimits: rateLimits ?? [],
+  });
+});
+
+app.delete('/api/admin/games/:slug', async (c) => {
+  if (!(await isAdminAuthenticated(c))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare(
+    'SELECT id, thumbnail_key FROM games WHERE slug = ?'
+  )
+    .bind(slug)
+    .first<{ id: number; thumbnail_key: string }>();
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+  await deleteGameAndAssets(c.env.DB, c.env.GAMES_BUCKET, game.id, slug, game.thumbnail_key);
+  return c.json({ ok: true });
+});
+
+app.delete('/api/admin/comments/:id', async (c) => {
+  if (!(await isAdminAuthenticated(c))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+  const id = Number(c.req.param('id'));
+  await c.env.DB.prepare('DELETE FROM game_comments WHERE id = ?').bind(id).run();
+  return c.json({ ok: true });
+});
+
+app.delete('/api/admin/users/:id', async (c) => {
+  if (!(await isAdminAuthenticated(c))) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+  const id = Number(c.req.param('id'));
+  const { results: userGames } = await c.env.DB.prepare(
+    'SELECT id, slug, thumbnail_key FROM games WHERE user_id = ?'
+  )
+    .bind(id)
+    .all<{ id: number; slug: string; thumbnail_key: string }>();
+
+  for (const g of userGames ?? []) {
+    await deleteGameAndAssets(c.env.DB, c.env.GAMES_BUCKET, g.id, g.slug, g.thumbnail_key);
+  }
+  await c.env.DB.prepare('DELETE FROM users WHERE id = ?').bind(id).run();
+  return c.json({ ok: true });
+});
+
+app.get('/api/games/:slug/save', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare('SELECT id FROM games WHERE slug = ?')
+    .bind(slug)
+    .first<{ id: number }>();
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+
+  const save = await c.env.DB.prepare(
+    'SELECT data, updated_at FROM game_saves WHERE game_id = ? AND user_id = ?'
+  )
+    .bind(game.id, user.id)
+    .first<{ data: string; updated_at: string }>();
+
+  let parsed: unknown = null;
+  if (save?.data) {
+    try {
+      parsed = JSON.parse(save.data);
+    } catch {
+      parsed = null;
+    }
+  }
+
+  return c.json({ data: parsed, updated_at: save?.updated_at ?? null });
+});
+
+app.put('/api/games/:slug/save', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Please log in to save progress.' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const limited = await checkRateLimit(c, `save:${user.id}:${slug}`, 30, 60);
+  if (limited) return limited;
+
+  const game = await c.env.DB.prepare('SELECT id FROM games WHERE slug = ?')
+    .bind(slug)
+    .first<{ id: number }>();
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as { data?: unknown };
+  const serialized = JSON.stringify(body.data ?? null);
+  if (serialized.length > 65536) {
+    return c.json({ error: 'Save data exceeds 64 KB limit.' }, 413);
+  }
+
+  await c.env.DB.prepare(
+    `INSERT INTO game_saves (game_id, user_id, data, updated_at)
+     VALUES (?, ?, ?, datetime('now'))
+     ON CONFLICT(game_id, user_id) DO UPDATE SET
+       data = excluded.data,
+       updated_at = datetime('now')`
+  )
+    .bind(game.id, user.id, serialized)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+app.delete('/api/games/:slug/save', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare('SELECT id FROM games WHERE slug = ?')
+    .bind(slug)
+    .first<{ id: number }>();
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+
+  await c.env.DB.prepare(
+    'DELETE FROM game_saves WHERE game_id = ? AND user_id = ?'
+  )
+    .bind(game.id, user.id)
+    .run();
+
+  return c.json({ ok: true });
+});
+
+app.get('/sdk.js', () => {
+  const js = `(function () {
+  var pending = {};
+  var seq = 0;
+
+  window.addEventListener('message', function (e) {
+    var msg = e.data;
+    if (!msg || typeof msg !== 'object' || !msg.requestId) return;
+    var cb = pending[msg.requestId];
+    if (!cb) return;
+    delete pending[msg.requestId];
+    clearTimeout(cb.timer);
+    cb.resolve(msg);
+  });
+
+  function send(type, payload) {
+    return new Promise(function (resolve) {
+      var id = 'gow_' + (++seq) + '_' + Date.now();
+      var timer = setTimeout(function () {
+        delete pending[id];
+        resolve({ ok: false, data: null });
+      }, 5000);
+      pending[id] = { resolve: resolve, timer: timer };
+      window.parent.postMessage({ type: type, requestId: id, data: payload }, '*');
+    });
+  }
+
+  window.GamesOnWeb = {
+    load: function () {
+      return send('GOW_LOAD').then(function (r) { return r.data !== undefined ? r.data : null; });
+    },
+    save: function (data) {
+      return send('GOW_SAVE', data).then(function (r) { return Boolean(r.ok); });
+    },
+    clear: function () {
+      return send('GOW_CLEAR').then(function (r) { return Boolean(r.ok); });
+    }
+  };
+})();
+`;
+  return new Response(js, {
+    headers: {
+      'Content-Type': 'application/javascript; charset=utf-8',
+      'Access-Control-Allow-Origin': '*',
+      'Cache-Control': 'public, max-age=3600',
+    },
+  });
 });
 
 app.get('/sandbox/:slug/*', async (c) => {

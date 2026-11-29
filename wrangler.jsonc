@@ -5,7 +5,7 @@
   "compatibility_date": "2026-01-01",
   "assets": {
     "not_found_handling": "single-page-application",
-    "run_worker_first": ["/api/*", "/sandbox/*"]
+    "run_worker_first": ["/api/*", "/sandbox/*", "/sdk.js"]
   },
   "d1_databases": [
     {
