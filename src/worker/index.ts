@@ -1,8 +1,20 @@
-import { Hono } from 'hono';
+import { Hono, type Context } from 'hono';
+import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 
 type Bindings = {
   DB: D1Database;
   GAMES_BUCKET: R2Bucket;
+};
+
+type UserPublic = {
+  id: number;
+  username: string;
+  email: string;
+};
+
+type UserRow = UserPublic & {
+  password_hash: string;
+  created_at: string;
 };
 
 type GameRow = {
@@ -10,9 +22,34 @@ type GameRow = {
   slug: string;
   title: string;
   creator: string;
+  user_id: number | null;
   entry_file: string;
+  version: number;
+  created_at: string;
+  likes_count: number;
+  dislikes_count: number;
+  comments_count: number;
+};
+
+type CommentRow = {
+  id: number;
+  game_id: number;
+  user_id: number;
+  username: string;
+  body: string;
   created_at: string;
 };
+
+type VersionRow = {
+  id: number;
+  game_id: number;
+  version: number;
+  notes: string;
+  created_at: string;
+};
+
+const SESSION_COOKIE = 'session_id';
+const SESSION_TTL_DAYS = 30;
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -67,45 +104,106 @@ function normalizePath(rawPath: string): string | null {
   return cleaned;
 }
 
-app.get('/api/games', async (c) => {
-  const { results } = await c.env.DB.prepare(
-    'SELECT id, slug, title, creator, entry_file, created_at FROM games ORDER BY id DESC LIMIT 100'
-  ).all<GameRow>();
-  return c.json({ games: results ?? [] });
-});
+function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
-app.get('/api/games/:slug', async (c) => {
-  const slug = c.req.param('slug');
-  const game = await c.env.DB.prepare(
-    'SELECT id, slug, title, creator, entry_file, created_at FROM games WHERE slug = ?'
+function fromHex(hex: string): Uint8Array {
+  const out = new Uint8Array(hex.length / 2);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+async function derivePbkdf2(password: string, salt: Uint8Array): Promise<Uint8Array> {
+  const key = await crypto.subtle.importKey(
+    'raw',
+    new TextEncoder().encode(password),
+    'PBKDF2',
+    false,
+    ['deriveBits']
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: 'PBKDF2', salt: salt.buffer as ArrayBuffer, iterations: 100_000, hash: 'SHA-256' },
+    key,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+async function hashPassword(password: string): Promise<string> {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const hash = await derivePbkdf2(password, salt);
+  return `${toHex(salt)}:${toHex(hash)}`;
+}
+
+async function verifyPassword(password: string, stored: string): Promise<boolean> {
+  const [saltHex, hashHex] = stored.split(':');
+  if (!saltHex || !hashHex) return false;
+  const candidate = await derivePbkdf2(password, fromHex(saltHex));
+  const expected = fromHex(hashHex);
+  if (candidate.length !== expected.length) return false;
+  let diff = 0;
+  for (let i = 0; i < candidate.length; i++) {
+    diff |= candidate[i] ^ expected[i];
+  }
+  return diff === 0;
+}
+
+async function createSession(c: Context<{ Bindings: Bindings }>, userId: number) {
+  const sessionId = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const expiresAt = new Date(Date.now() + SESSION_TTL_DAYS * 86400_000)
+    .toISOString()
+    .slice(0, 19)
+    .replace('T', ' ');
+
+  await c.env.DB.prepare(
+    'INSERT INTO sessions (id, user_id, expires_at) VALUES (?, ?, ?)'
   )
-    .bind(slug)
-    .first<GameRow>();
+    .bind(sessionId, userId, expiresAt)
+    .run();
 
-  if (!game) {
-    return c.json({ error: 'Game not found' }, 404);
-  }
-  return c.json({ game });
-});
+  const isHttps = new URL(c.req.url).protocol === 'https:';
+  setCookie(c, SESSION_COOKIE, sessionId, {
+    httpOnly: true,
+    sameSite: 'Lax',
+    secure: isHttps,
+    path: '/',
+    maxAge: SESSION_TTL_DAYS * 86400,
+  });
+}
 
-app.post('/api/games', async (c) => {
-  const formData = await c.req.formData();
-  const title = String(formData.get('title') ?? '').trim().slice(0, 80);
-  const creator = String(formData.get('creator') ?? '').trim().slice(0, 40) || 'Anonymous';
+async function getSessionUser(c: Context<{ Bindings: Bindings }>): Promise<UserPublic | null> {
+  const sessionId = getCookie(c, SESSION_COOKIE);
+  if (!sessionId) return null;
 
-  if (!title) {
-    return c.json({ error: 'Game title is required.' }, 400);
-  }
+  const user = await c.env.DB.prepare(
+    `SELECT u.id, u.username, u.email
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.id = ? AND s.expires_at > datetime('now')`
+  )
+    .bind(sessionId)
+    .first<UserPublic>();
 
+  return user ?? null;
+}
+
+async function uploadGameBundle(
+  formData: FormData,
+  r2Prefix: string,
+  bucket: R2Bucket
+): Promise<{ ok: true } | { ok: false; error: string }> {
   const rawFiles = formData.getAll('files');
   const rawPaths = formData.getAll('paths').map((p) => String(p));
 
   const files = rawFiles.filter((f): f is File => f instanceof File);
   if (files.length === 0) {
-    return c.json({ error: 'Please attach at least one HTML file or zip.' }, 400);
+    return { ok: false, error: 'Please attach at least one HTML file or zip.' };
   }
   if (files.length > 100) {
-    return c.json({ error: 'Too many files (max 100).' }, 400);
+    return { ok: false, error: 'Too many files (max 100).' };
   }
 
   let totalBytes = 0;
@@ -115,31 +213,28 @@ app.post('/api/games', async (c) => {
     const file = files[i];
     totalBytes += file.size;
     if (totalBytes > 25 * 1024 * 1024) {
-      return c.json({ error: 'Total game size exceeds 25 MB limit.' }, 400);
+      return { ok: false, error: 'Total game size exceeds 25 MB limit.' };
     }
     const relPath = normalizePath(rawPaths[i] || file.name);
     if (!relPath) {
-      return c.json({ error: 'Invalid file path.' }, 400);
+      return { ok: false, error: 'Invalid file path.' };
     }
     entries.push({ path: relPath, file });
   }
 
-  // If a single .html/.htm file was uploaded with a custom name, normalize it to index.html
   if (entries.length === 1 && /\.(html?)$/i.test(entries[0].path)) {
     entries[0].path = 'index.html';
   }
 
   const hasIndex = entries.some((e) => e.path.toLowerCase() === 'index.html');
   if (!hasIndex) {
-    return c.json({ error: 'Your upload must include an index.html file.' }, 400);
+    return { ok: false, error: 'Your upload must include an index.html file.' };
   }
-
-  const slug = slugify(title);
 
   await Promise.all(
     entries.map(async ({ path, file }) => {
       const buffer = await file.arrayBuffer();
-      await c.env.GAMES_BUCKET.put(`games/${slug}/${path}`, buffer, {
+      await bucket.put(`${r2Prefix}/${path}`, buffer, {
         httpMetadata: {
           contentType: getMimeType(path),
         },
@@ -147,19 +242,415 @@ app.post('/api/games', async (c) => {
     })
   );
 
-  await c.env.DB.prepare(
-    'INSERT INTO games (slug, title, creator, entry_file) VALUES (?, ?, ?, ?)'
+  return { ok: true };
+}
+
+const GAME_SELECT_SQL = `
+  SELECT
+    g.id, g.slug, g.title, g.creator, g.user_id, g.entry_file, g.version, g.created_at,
+    COALESCE((SELECT COUNT(*) FROM game_votes v WHERE v.game_id = g.id AND v.vote = 1), 0) AS likes_count,
+    COALESCE((SELECT COUNT(*) FROM game_votes v WHERE v.game_id = g.id AND v.vote = -1), 0) AS dislikes_count,
+    COALESCE((SELECT COUNT(*) FROM game_comments c WHERE c.game_id = g.id), 0) AS comments_count
+  FROM games g
+`;
+
+app.get('/api/auth/me', async (c) => {
+  const user = await getSessionUser(c);
+  return c.json({ user });
+});
+
+app.post('/api/auth/signup', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    username?: string;
+    email?: string;
+    password?: string;
+  };
+
+  const username = String(body.username ?? '').trim();
+  const email = String(body.email ?? '').trim().toLowerCase();
+  const password = String(body.password ?? '');
+
+  if (!/^[a-zA-Z0-9_-]{3,24}$/.test(username)) {
+    return c.json(
+      { error: 'Username must be 3–24 characters (letters, numbers, _ or -).' },
+      400
+    );
+  }
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return c.json({ error: 'Please enter a valid email address.' }, 400);
+  }
+  if (password.length < 6) {
+    return c.json({ error: 'Password must be at least 6 characters.' }, 400);
+  }
+
+  const existing = await c.env.DB.prepare(
+    'SELECT id FROM users WHERE LOWER(username) = LOWER(?) OR email = ?'
   )
-    .bind(slug, title, creator, 'index.html')
+    .bind(username, email)
+    .first<{ id: number }>();
+
+  if (existing) {
+    return c.json({ error: 'Username or email is already taken.' }, 409);
+  }
+
+  const passwordHash = await hashPassword(password);
+  const res = await c.env.DB.prepare(
+    'INSERT INTO users (username, email, password_hash) VALUES (?, ?, ?)'
+  )
+    .bind(username, email, passwordHash)
     .run();
 
-  const created = await c.env.DB.prepare(
-    'SELECT id, slug, title, creator, entry_file, created_at FROM games WHERE slug = ?'
+  const userId = Number(res.meta.last_row_id);
+  await createSession(c, userId);
+
+  return c.json({ user: { id: userId, username, email } }, 201);
+});
+
+app.post('/api/auth/login', async (c) => {
+  const body = (await c.req.json().catch(() => ({}))) as {
+    email?: string;
+    password?: string;
+  };
+
+  const email = String(body.email ?? '').trim().toLowerCase();
+  const password = String(body.password ?? '');
+
+  if (!email || !password) {
+    return c.json({ error: 'Email and password are required.' }, 400);
+  }
+
+  const user = await c.env.DB.prepare(
+    'SELECT id, username, email, password_hash, created_at FROM users WHERE email = ?'
   )
+    .bind(email)
+    .first<UserRow>();
+
+  if (!user || !(await verifyPassword(password, user.password_hash))) {
+    return c.json({ error: 'Invalid email or password.' }, 401);
+  }
+
+  await createSession(c, user.id);
+  return c.json({
+    user: { id: user.id, username: user.username, email: user.email },
+  });
+});
+
+app.post('/api/auth/logout', async (c) => {
+  const sessionId = getCookie(c, SESSION_COOKIE);
+  if (sessionId) {
+    await c.env.DB.prepare('DELETE FROM sessions WHERE id = ?').bind(sessionId).run();
+    deleteCookie(c, SESSION_COOKIE, { path: '/' });
+  }
+  return c.json({ ok: true });
+});
+
+app.get('/api/my/games', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const { results } = await c.env.DB.prepare(
+    `${GAME_SELECT_SQL} WHERE g.user_id = ? ORDER BY g.id DESC LIMIT 100`
+  )
+    .bind(user.id)
+    .all<GameRow>();
+
+  return c.json({ games: results ?? [] });
+});
+
+app.get('/api/games', async (c) => {
+  const { results } = await c.env.DB.prepare(
+    `${GAME_SELECT_SQL} ORDER BY g.id DESC LIMIT 100`
+  ).all<GameRow>();
+  return c.json({ games: results ?? [] });
+});
+
+app.get('/api/games/:slug', async (c) => {
+  const slug = c.req.param('slug');
+  const user = await getSessionUser(c);
+
+  const game = await c.env.DB.prepare(`${GAME_SELECT_SQL} WHERE g.slug = ?`)
     .bind(slug)
     .first<GameRow>();
 
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+
+  let userVote = 0;
+  if (user) {
+    const v = await c.env.DB.prepare(
+      'SELECT vote FROM game_votes WHERE game_id = ? AND user_id = ?'
+    )
+      .bind(game.id, user.id)
+      .first<{ vote: number }>();
+    userVote = v?.vote ?? 0;
+  }
+
+  const [{ results: comments }, { results: versions }] = await Promise.all([
+    c.env.DB.prepare(
+      'SELECT id, game_id, user_id, username, body, created_at FROM game_comments WHERE game_id = ? ORDER BY id DESC LIMIT 100'
+    )
+      .bind(game.id)
+      .all<CommentRow>(),
+    c.env.DB.prepare(
+      'SELECT id, game_id, version, notes, created_at FROM game_versions WHERE game_id = ? ORDER BY version DESC'
+    )
+      .bind(game.id)
+      .all<VersionRow>(),
+  ]);
+
+  return c.json({
+    game,
+    userVote,
+    comments: comments ?? [],
+    versions: versions ?? [],
+  });
+});
+
+app.post('/api/games', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Please log in to publish a game.' }, 401);
+  }
+
+  const formData = await c.req.formData();
+  const title = String(formData.get('title') ?? '').trim().slice(0, 80);
+  const notes = String(formData.get('notes') ?? '').trim().slice(0, 200) || 'Initial release';
+
+  if (!title) {
+    return c.json({ error: 'Game title is required.' }, 400);
+  }
+
+  const slug = slugify(title);
+  const uploadRes = await uploadGameBundle(formData, `games/${slug}/v1`, c.env.GAMES_BUCKET);
+  if (!uploadRes.ok) {
+    return c.json({ error: uploadRes.error }, 400);
+  }
+
+  const insertRes = await c.env.DB.prepare(
+    'INSERT INTO games (slug, title, creator, user_id, entry_file, version) VALUES (?, ?, ?, ?, ?, 1)'
+  )
+    .bind(slug, title, user.username, user.id, 'index.html')
+    .run();
+
+  const gameId = Number(insertRes.meta.last_row_id);
+  await c.env.DB.prepare(
+    'INSERT INTO game_versions (game_id, version, notes) VALUES (?, 1, ?)'
+  )
+    .bind(gameId, notes)
+    .run();
+
+  const created = await c.env.DB.prepare(`${GAME_SELECT_SQL} WHERE g.id = ?`)
+    .bind(gameId)
+    .first<GameRow>();
+
   return c.json({ game: created }, 201);
+});
+
+app.post('/api/games/:slug/versions', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Please log in to update a game.' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare(
+    'SELECT id, user_id, version FROM games WHERE slug = ?'
+  )
+    .bind(slug)
+    .first<{ id: number; user_id: number | null; version: number }>();
+
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+  if (game.user_id !== user.id) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  const formData = await c.req.formData();
+  const notes = String(formData.get('notes') ?? '').trim().slice(0, 200) || 'Update';
+  const nextVersion = (game.version || 1) + 1;
+
+  const uploadRes = await uploadGameBundle(
+    formData,
+    `games/${slug}/v${nextVersion}`,
+    c.env.GAMES_BUCKET
+  );
+  if (!uploadRes.ok) {
+    return c.json({ error: uploadRes.error }, 400);
+  }
+
+  await c.env.DB.prepare('UPDATE games SET version = ? WHERE id = ?')
+    .bind(nextVersion, game.id)
+    .run();
+
+  await c.env.DB.prepare(
+    'INSERT INTO game_versions (game_id, version, notes) VALUES (?, ?, ?)'
+  )
+    .bind(game.id, nextVersion, notes)
+    .run();
+
+  const [updatedGame, { results: versions }] = await Promise.all([
+    c.env.DB.prepare(`${GAME_SELECT_SQL} WHERE g.id = ?`).bind(game.id).first<GameRow>(),
+    c.env.DB.prepare(
+      'SELECT id, game_id, version, notes, created_at FROM game_versions WHERE game_id = ? ORDER BY version DESC'
+    )
+      .bind(game.id)
+      .all<VersionRow>(),
+  ]);
+
+  return c.json({ game: updatedGame, versions: versions ?? [] }, 201);
+});
+
+app.post('/api/games/:slug/vote', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Please log in to vote.' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const body = (await c.req.json().catch(() => ({}))) as { vote?: number };
+  const vote = body.vote === 1 ? 1 : body.vote === -1 ? -1 : 0;
+  if (vote === 0) {
+    return c.json({ error: 'Vote must be 1 or -1.' }, 400);
+  }
+
+  const game = await c.env.DB.prepare('SELECT id FROM games WHERE slug = ?')
+    .bind(slug)
+    .first<{ id: number }>();
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+
+  const existing = await c.env.DB.prepare(
+    'SELECT vote FROM game_votes WHERE game_id = ? AND user_id = ?'
+  )
+    .bind(game.id, user.id)
+    .first<{ vote: number }>();
+
+  let nextUserVote = vote;
+  if (existing && existing.vote === vote) {
+    await c.env.DB.prepare(
+      'DELETE FROM game_votes WHERE game_id = ? AND user_id = ?'
+    )
+      .bind(game.id, user.id)
+      .run();
+    nextUserVote = 0;
+  } else {
+    await c.env.DB.prepare(
+      `INSERT INTO game_votes (game_id, user_id, vote)
+       VALUES (?, ?, ?)
+       ON CONFLICT(game_id, user_id) DO UPDATE SET vote = excluded.vote`
+    )
+      .bind(game.id, user.id, vote)
+      .run();
+  }
+
+  const counts = await c.env.DB.prepare(
+    `SELECT
+       COALESCE(SUM(CASE WHEN vote = 1 THEN 1 ELSE 0 END), 0) AS likes_count,
+       COALESCE(SUM(CASE WHEN vote = -1 THEN 1 ELSE 0 END), 0) AS dislikes_count
+     FROM game_votes WHERE game_id = ?`
+  )
+    .bind(game.id)
+    .first<{ likes_count: number; dislikes_count: number }>();
+
+  return c.json({
+    likes_count: counts?.likes_count ?? 0,
+    dislikes_count: counts?.dislikes_count ?? 0,
+    userVote: nextUserVote,
+  });
+});
+
+app.post('/api/games/:slug/comments', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Please log in to comment.' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const bodyObj = (await c.req.json().catch(() => ({}))) as { body?: string };
+  const text = String(bodyObj.body ?? '').trim().slice(0, 500);
+  if (!text) {
+    return c.json({ error: 'Comment cannot be empty.' }, 400);
+  }
+
+  const game = await c.env.DB.prepare('SELECT id FROM games WHERE slug = ?')
+    .bind(slug)
+    .first<{ id: number }>();
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+
+  const res = await c.env.DB.prepare(
+    'INSERT INTO game_comments (game_id, user_id, username, body) VALUES (?, ?, ?, ?)'
+  )
+    .bind(game.id, user.id, user.username, text)
+    .run();
+
+  const comment = await c.env.DB.prepare(
+    'SELECT id, game_id, user_id, username, body, created_at FROM game_comments WHERE id = ?'
+  )
+    .bind(Number(res.meta.last_row_id))
+    .first<CommentRow>();
+
+  return c.json({ comment }, 201);
+});
+
+app.delete('/api/comments/:id', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const id = Number(c.req.param('id'));
+  const comment = await c.env.DB.prepare(
+    'SELECT id, user_id FROM game_comments WHERE id = ?'
+  )
+    .bind(id)
+    .first<{ id: number; user_id: number }>();
+
+  if (!comment) {
+    return c.json({ error: 'Comment not found' }, 404);
+  }
+  if (comment.user_id !== user.id) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  await c.env.DB.prepare('DELETE FROM game_comments WHERE id = ?').bind(id).run();
+  return c.json({ ok: true });
+});
+
+app.delete('/api/games/:slug', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare(
+    'SELECT id, user_id FROM games WHERE slug = ?'
+  )
+    .bind(slug)
+    .first<{ id: number; user_id: number | null }>();
+
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+  if (game.user_id !== user.id) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  await c.env.DB.prepare('DELETE FROM games WHERE id = ?').bind(game.id).run();
+
+  const listed = await c.env.GAMES_BUCKET.list({ prefix: `games/${slug}/` });
+  if (listed.objects.length > 0) {
+    await c.env.GAMES_BUCKET.delete(listed.objects.map((o) => o.key));
+  }
+
+  return c.json({ ok: true });
 });
 
 app.get('/sandbox/:slug/*', async (c) => {
@@ -173,7 +664,16 @@ app.get('/sandbox/:slug/*', async (c) => {
     return c.text('Invalid path', 400);
   }
 
-  const object = await c.env.GAMES_BUCKET.get(`games/${slug}/${subPath}`);
+  const game = await c.env.DB.prepare('SELECT version FROM games WHERE slug = ?')
+    .bind(slug)
+    .first<{ version: number }>();
+
+  const ver = game?.version ?? 1;
+  let object = await c.env.GAMES_BUCKET.get(`games/${slug}/v${ver}/${subPath}`);
+  if (!object && ver === 1) {
+    object = await c.env.GAMES_BUCKET.get(`games/${slug}/${subPath}`);
+  }
+
   if (!object) {
     return c.text('Not found', 404);
   }
@@ -191,4 +691,3 @@ app.get('/sandbox/:slug/*', async (c) => {
 });
 
 export default app;
-

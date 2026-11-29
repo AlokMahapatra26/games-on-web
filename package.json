@@ -8,12 +8,13 @@
     "build": "vite build",
     "preview": "vite preview",
     "deploy": "vite build && wrangler deploy",
-    "db:local": "wrangler d1 migrations apply games-on-web-db --local --yes",
+    "db:local": "wrangler d1 migrations apply games-on-web-db --local -y",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
     "fflate": "^0.8.2",
     "hono": "^4.7.10",
+    "lucide-react": "^1.84.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0"
   },
