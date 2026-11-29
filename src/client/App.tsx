@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { unzipSync } from 'fflate';
-import { Gamepad2, MessageSquare, ThumbsDown, ThumbsUp } from 'lucide-react';
+import { Download, Gamepad2, LogOut, MessageSquare, Moon, Pencil, Play, Plus, Sun, ThumbsDown, ThumbsUp, Trash2, Upload, User as UserIcon } from 'lucide-react';
 
 type User = {
   id: number;
@@ -93,12 +93,32 @@ export default function App() {
   const path = usePath();
   const [user, setUser] = useState<User | null>(null);
   const [authLoaded, setAuthLoaded] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const [dark, setDark] = useState(() =>
+    document.documentElement.getAttribute('data-theme') === 'dark'
+  );
+
+  function toggleTheme() {
+    const next = !dark;
+    setDark(next);
+    if (next) {
+      document.documentElement.setAttribute('data-theme', 'dark');
+      localStorage.setItem('theme', 'dark');
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+      localStorage.setItem('theme', 'light');
+    }
+  }
 
   useEffect(() => {
     fetch('/api/auth/me')
       .then((r) => r.json() as Promise<{ user: User | null }>)
       .then((data) => setUser(data.user ?? null))
       .finally(() => setAuthLoaded(true));
+    fetch('/api/config')
+      .then((r) => r.json() as Promise<{ turnstileSiteKey?: string | null }>)
+      .then((data) => setTurnstileSiteKey(data.turnstileSiteKey ?? null))
+      .catch(() => {});
   }, []);
 
   async function handleLogout() {
@@ -125,32 +145,50 @@ export default function App() {
           </a>
 
           <div className="nav-actions">
+            <button
+              type="button"
+              className="btn btn-outline btn-icon"
+              onClick={toggleTheme}
+              aria-label={dark ? 'Switch to light mode' : 'Switch to dark mode'}
+              title={dark ? 'Light mode' : 'Dark mode'}
+            >
+              {dark ? <Sun size={16} /> : <Moon size={16} />}
+            </button>
             {authLoaded && user ? (
               <>
                 <a
                   href="/profile"
-                  className="btn btn-outline"
+                  className="btn btn-outline btn-icon"
+                  title={`Profile (@${user.username})`}
+                  aria-label={`Profile (@${user.username})`}
                   onClick={(e) => {
                     e.preventDefault();
                     navigate('/profile');
                   }}
                 >
-                  @{user.username}
+                  <UserIcon size={16} />
                 </a>
                 {path !== '/publish' && (
                   <a
                     href="/publish"
-                    className="btn btn-red"
+                    className="btn btn-red btn-icon"
+                    title="Publish Game"
+                    aria-label="Publish Game"
                     onClick={(e) => {
                       e.preventDefault();
                       navigate('/publish');
                     }}
                   >
-                    + Publish Game
+                    <Plus size={16} />
                   </a>
                 )}
-                <button className="btn btn-outline" onClick={handleLogout}>
-                  Log out
+                <button
+                  className="btn btn-outline btn-icon"
+                  onClick={handleLogout}
+                  title="Log out"
+                  aria-label="Log out"
+                >
+                  <LogOut size={16} />
                 </button>
               </>
             ) : authLoaded ? (
@@ -183,13 +221,13 @@ export default function App() {
 
       <main className="container">
         {path === '/login' ? (
-          <AuthPage mode="login" onAuth={(u) => { setUser(u); navigate('/'); }} />
+          <AuthPage mode="login" turnstileSiteKey={turnstileSiteKey} onAuth={(u) => { setUser(u); navigate('/'); }} />
         ) : path === '/signup' ? (
-          <AuthPage mode="signup" onAuth={(u) => { setUser(u); navigate('/'); }} />
+          <AuthPage mode="signup" turnstileSiteKey={turnstileSiteKey} onAuth={(u) => { setUser(u); navigate('/'); }} />
         ) : path === '/profile' ? (
           <ProfilePage user={user} authLoaded={authLoaded} />
         ) : path === '/publish' ? (
-          <PublishPage user={user} authLoaded={authLoaded} />
+          <PublishPage user={user} authLoaded={authLoaded} turnstileSiteKey={turnstileSiteKey} />
         ) : playMatch ? (
           <PlayPage slug={decodeURIComponent(playMatch[1])} user={user} />
         ) : (
@@ -198,6 +236,76 @@ export default function App() {
       </main>
     </div>
   );
+}
+
+declare global {
+  interface Window {
+    turnstile?: {
+      render: (
+        el: HTMLElement,
+        opts: {
+          sitekey: string;
+          callback: (token: string) => void;
+          'expired-callback'?: () => void;
+          'error-callback'?: () => void;
+        }
+      ) => string;
+      remove: (id: string) => void;
+    };
+  }
+}
+
+function TurnstileWidget({
+  siteKey,
+  onToken,
+}: {
+  siteKey: string | null;
+  onToken: (token: string) => void;
+}) {
+  const containerRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!siteKey || !containerRef.current) return;
+    let widgetId: string | null = null;
+    let cancelled = false;
+
+    const mount = () => {
+      if (cancelled || !containerRef.current || !window.turnstile) return;
+      widgetId = window.turnstile.render(containerRef.current, {
+        sitekey: siteKey,
+        callback: (t) => onToken(t),
+        'expired-callback': () => onToken(''),
+        'error-callback': () => onToken(''),
+      });
+    };
+
+    if (window.turnstile) {
+      mount();
+    } else {
+      const existing = document.querySelector('script[data-turnstile="1"]');
+      if (!existing) {
+        const script = document.createElement('script');
+        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+        script.async = true;
+        script.defer = true;
+        script.dataset.turnstile = '1';
+        script.addEventListener('load', mount);
+        document.head.appendChild(script);
+      } else {
+        existing.addEventListener('load', mount);
+      }
+    }
+
+    return () => {
+      cancelled = true;
+      if (widgetId && window.turnstile) {
+        window.turnstile.remove(widgetId);
+      }
+    };
+  }, [siteKey, onToken]);
+
+  if (!siteKey) return null;
+  return <div ref={containerRef} style={{ marginBottom: 14 }} />;
 }
 
 function GameThumbnail({ game }: { game: Game }) {
@@ -299,14 +407,17 @@ function HomePage({ user }: { user: User | null }) {
 
 function AuthPage({
   mode,
+  turnstileSiteKey,
   onAuth,
 }: {
   mode: 'login' | 'signup';
+  turnstileSiteKey: string | null;
   onAuth: (user: User) => void;
 }) {
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
+  const [turnstileToken, setTurnstileToken] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -318,7 +429,9 @@ function AuthPage({
     try {
       const endpoint = mode === 'signup' ? '/api/auth/signup' : '/api/auth/login';
       const payload =
-        mode === 'signup' ? { username, email, password } : { email, password };
+        mode === 'signup'
+          ? { username, email, password, turnstileToken }
+          : { email, password, turnstileToken };
 
       const res = await fetch(endpoint, {
         method: 'POST',
@@ -402,6 +515,8 @@ function AuthPage({
           />
         </div>
 
+        <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
+
         <button
           type="submit"
           className="btn btn-red"
@@ -454,15 +569,18 @@ function AuthPage({
 function PublishPage({
   user,
   authLoaded,
+  turnstileSiteKey,
 }: {
   user: User | null;
   authLoaded: boolean;
+  turnstileSiteKey: string | null;
 }) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
   const [notes, setNotes] = useState('');
   const [thumbnailFile, setThumbnailFile] = useState<File | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
 
@@ -512,6 +630,7 @@ function PublishPage({
       if (description.trim()) formData.append('description', description.trim());
       if (notes.trim()) formData.append('notes', notes.trim());
       if (thumbnailFile) formData.append('thumbnail', thumbnailFile);
+      if (turnstileToken) formData.append('turnstileToken', turnstileToken);
 
       for (const item of extracted) {
         formData.append('files', item.blob, item.path);
@@ -647,6 +766,8 @@ function PublishPage({
             )}
           </label>
         </div>
+
+        <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
 
         <button
           type="submit"
@@ -822,16 +943,45 @@ function ProfilePage({
     );
   }
 
+  const totalLikes = games.reduce((sum, g) => sum + g.likes_count, 0);
+  const totalComments = games.reduce((sum, g) => sum + g.comments_count, 0);
+
   return (
     <div>
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">@{user.username}</h1>
-          <div className="muted">{user.email}</div>
+      <div className="profile-banner">
+        <div className="profile-identity">
+          <div className="profile-avatar">
+            {user.username.slice(0, 1).toUpperCase()}
+          </div>
+          <div>
+            <h1 className="page-title" style={{ fontSize: 22 }}>@{user.username}</h1>
+            <div className="muted">{user.email}</div>
+          </div>
         </div>
-        <span className="muted">
-          {loading ? 'Loading...' : `${games.length} published game${games.length === 1 ? '' : 's'}`}
-        </span>
+
+        <div className="profile-stats">
+          <div className="profile-stat">
+            <div className="profile-stat-val">{loading ? '—' : games.length}</div>
+            <div className="profile-stat-label">Games</div>
+          </div>
+          <div className="profile-stat">
+            <div className="profile-stat-val">{loading ? '—' : totalLikes}</div>
+            <div className="profile-stat-label">Likes</div>
+          </div>
+          <div className="profile-stat">
+            <div className="profile-stat-val">{loading ? '—' : totalComments}</div>
+            <div className="profile-stat-label">Comments</div>
+          </div>
+        </div>
+      </div>
+
+      <div className="page-header" style={{ marginBottom: 16 }}>
+        <h2 style={{ margin: 0, fontSize: 16, fontWeight: 600, letterSpacing: '-0.02em' }}>
+          Your Published Games
+        </h2>
+        <button className="btn btn-red" onClick={() => navigate('/publish')}>
+          <Plus size={15} /> Publish New
+        </button>
       </div>
 
       {editingGame && (
@@ -985,74 +1135,105 @@ function ProfilePage({
           </button>
         </div>
       ) : (
-        <div className="grid">
+        <div className="profile-list">
           {games.map((g) => (
-            <div key={g.id} className="card">
-              <GameThumbnail game={g} />
-              <div className="card-body">
-                <div>
-                  <div className="card-top-row">
-                    <h2 className="card-title">{g.title}</h2>
-                    <span className="badge">v{g.version}</span>
+            <div key={g.id} className="profile-row">
+              <div className="profile-row-thumb">
+                {g.thumbnail_key ? (
+                  <img
+                    className="card-thumb"
+                    src={`/api/thumbnails/${encodeURIComponent(g.slug)}?k=${encodeURIComponent(g.thumbnail_key)}`}
+                    alt={g.title}
+                    loading="lazy"
+                  />
+                ) : (
+                  <div className="card-thumb-wrap card-thumb-empty" style={{ borderBottom: 0, height: '100%' }}>
+                    <Gamepad2 size={20} />
                   </div>
-                  {g.description && <p className="card-desc">{g.description}</p>}
-                  <div className="card-stats">
-                    <span className="stat-item">
-                      <ThumbsUp size={14} /> {g.likes_count}
-                    </span>
-                    <span className="stat-item">
-                      <ThumbsDown size={14} /> {g.dislikes_count}
-                    </span>
-                    <span className="stat-item">
-                      <MessageSquare size={14} /> {g.comments_count}
-                    </span>
-                  </div>
+                )}
+              </div>
+
+              <div className="profile-row-info">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span className="card-title" style={{ margin: 0 }}>{g.title}</span>
+                  <span className="badge">v{g.version}</span>
                 </div>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <a
-                    href={`/play/${g.slug}`}
-                    className="btn btn-red"
-                    style={{ flex: 1 }}
-                    onClick={(e) => {
-                      e.preventDefault();
-                      navigate(`/play/${g.slug}`);
-                    }}
-                  >
-                    Play
-                  </a>
-                  <button
-                    className="btn btn-outline"
-                    onClick={() => {
-                      setUpdatingGame(null);
-                      setEditingGame(g);
-                      setEditTitle(g.title);
-                      setEditDescription(g.description ?? '');
-                      setEditThumbnail(null);
-                      setEditError('');
-                    }}
-                  >
-                    Edit
-                  </button>
-                  <button
-                    className="btn btn-outline"
-                    onClick={() => {
-                      setEditingGame(null);
-                      setUpdatingGame(g);
-                      setUpdateFile(null);
-                      setUpdateNotes('');
-                      setUpdateError('');
-                    }}
-                  >
-                    Update
-                  </button>
-                  <button
-                    className="btn btn-outline"
-                    disabled={deletingSlug === g.slug}
-                    onClick={() => handleDelete(g)}
-                  >
-                    {deletingSlug === g.slug ? '...' : 'Delete'}
-                  </button>
+                {g.description && (
+                  <div className="profile-row-desc">{g.description}</div>
+                )}
+                <div className="card-stats" style={{ marginTop: 6 }}>
+                  <span className="stat-item">
+                    <ThumbsUp size={13} /> {g.likes_count}
+                  </span>
+                  <span className="stat-item">
+                    <ThumbsDown size={13} /> {g.dislikes_count}
+                  </span>
+                  <span className="stat-item">
+                    <MessageSquare size={13} /> {g.comments_count}
+                  </span>
+                  <span className="muted" style={{ fontSize: 12, fontFamily: 'var(--font-mono)' }}>
+                    /{g.slug}
+                  </span>
                 </div>
+              </div>
+
+              <div className="profile-row-actions">
+                <a
+                  href={`/play/${g.slug}`}
+                  className="btn btn-red"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigate(`/play/${g.slug}`);
+                  }}
+                >
+                  <Play size={14} /> Play
+                </a>
+                <a
+                  href={`/api/games/${encodeURIComponent(g.slug)}/download`}
+                  className="btn btn-outline btn-icon"
+                  title="Download game files"
+                  aria-label="Download game files"
+                >
+                  <Download size={15} />
+                </a>
+                <button
+                  className="btn btn-outline btn-icon"
+                  title="Edit details & thumbnail"
+                  aria-label="Edit details & thumbnail"
+                  onClick={() => {
+                    setUpdatingGame(null);
+                    setEditingGame(g);
+                    setEditTitle(g.title);
+                    setEditDescription(g.description ?? '');
+                    setEditThumbnail(null);
+                    setEditError('');
+                  }}
+                >
+                  <Pencil size={15} />
+                </button>
+                <button
+                  className="btn btn-outline btn-icon"
+                  title="Push new version"
+                  aria-label="Push new version"
+                  onClick={() => {
+                    setEditingGame(null);
+                    setUpdatingGame(g);
+                    setUpdateFile(null);
+                    setUpdateNotes('');
+                    setUpdateError('');
+                  }}
+                >
+                  <Upload size={15} />
+                </button>
+                <button
+                  className="btn btn-outline btn-icon"
+                  title="Delete game"
+                  aria-label="Delete game"
+                  disabled={deletingSlug === g.slug}
+                  onClick={() => handleDelete(g)}
+                >
+                  <Trash2 size={15} />
+                </button>
               </div>
             </div>
           ))}

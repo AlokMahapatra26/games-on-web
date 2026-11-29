@@ -1,9 +1,12 @@
 import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
+import { zipSync } from 'fflate';
 
 type Bindings = {
   DB: D1Database;
   GAMES_BUCKET: R2Bucket;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET?: string;
 };
 
 type UserPublic = {
@@ -192,6 +195,73 @@ async function getSessionUser(c: Context<{ Bindings: Bindings }>): Promise<UserP
   return user ?? null;
 }
 
+function getClientIp(c: Context<{ Bindings: Bindings }>): string {
+  return (
+    c.req.header('CF-Connecting-IP') ||
+    c.req.header('X-Forwarded-For')?.split(',')[0]?.trim() ||
+    'local'
+  );
+}
+
+async function checkRateLimit(
+  c: Context<{ Bindings: Bindings }>,
+  bucketKey: string,
+  limit: number,
+  windowSeconds: number
+): Promise<Response | null> {
+  const now = Math.floor(Date.now() / 1000);
+  const nextReset = now + windowSeconds;
+  const row = await c.env.DB.prepare(
+    `INSERT INTO rate_limits (key, count, reset_at)
+     VALUES (?, 1, ?)
+     ON CONFLICT(key) DO UPDATE SET
+       count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+       reset_at = CASE WHEN rate_limits.reset_at <= ? THEN ? ELSE rate_limits.reset_at END
+     RETURNING count, reset_at`
+  )
+    .bind(bucketKey, nextReset, now, now, nextReset)
+    .first<{ count: number; reset_at: number }>();
+
+  if (row && row.count > limit) {
+    const retryAfter = Math.max(1, row.reset_at - now);
+    return c.json(
+      { error: 'Too many requests. Please try again later.' },
+      429,
+      { 'Retry-After': String(retryAfter) }
+    );
+  }
+  return null;
+}
+
+async function verifyTurnstile(
+  c: Context<{ Bindings: Bindings }>,
+  token: unknown
+): Promise<boolean> {
+  const secret = c.env.TURNSTILE_SECRET;
+  if (!secret) return true;
+  if (typeof token !== 'string' || token.length === 0 || token.length > 2048) {
+    return false;
+  }
+
+  try {
+    const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      signal: AbortSignal.timeout(10_000),
+      body: new URLSearchParams({
+        secret,
+        response: token,
+        remoteip: getClientIp(c),
+      }),
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as { success?: boolean };
+    return data.success === true;
+  } catch {
+    return false;
+  }
+}
+
 async function uploadGameBundle(
   formData: FormData,
   r2Prefix: string,
@@ -282,17 +352,29 @@ const GAME_SELECT_SQL = `
   FROM games g
 `;
 
+app.get('/api/config', (c) => {
+  return c.json({ turnstileSiteKey: c.env.TURNSTILE_SITE_KEY || null });
+});
+
 app.get('/api/auth/me', async (c) => {
   const user = await getSessionUser(c);
   return c.json({ user });
 });
 
 app.post('/api/auth/signup', async (c) => {
+  const limited = await checkRateLimit(c, `signup:${getClientIp(c)}`, 10, 900);
+  if (limited) return limited;
+
   const body = (await c.req.json().catch(() => ({}))) as {
     username?: string;
     email?: string;
     password?: string;
+    turnstileToken?: string;
   };
+
+  if (!(await verifyTurnstile(c, body.turnstileToken))) {
+    return c.json({ error: 'Bot verification failed. Please try again.' }, 403);
+  }
 
   const username = String(body.username ?? '').trim();
   const email = String(body.email ?? '').trim().toLowerCase();
@@ -335,10 +417,18 @@ app.post('/api/auth/signup', async (c) => {
 });
 
 app.post('/api/auth/login', async (c) => {
+  const limited = await checkRateLimit(c, `login:${getClientIp(c)}`, 10, 900);
+  if (limited) return limited;
+
   const body = (await c.req.json().catch(() => ({}))) as {
     email?: string;
     password?: string;
+    turnstileToken?: string;
   };
+
+  if (!(await verifyTurnstile(c, body.turnstileToken))) {
+    return c.json({ error: 'Bot verification failed. Please try again.' }, 403);
+  }
 
   const email = String(body.email ?? '').trim().toLowerCase();
   const password = String(body.password ?? '');
@@ -443,7 +533,13 @@ app.post('/api/games', async (c) => {
     return c.json({ error: 'Please log in to publish a game.' }, 401);
   }
 
+  const limited = await checkRateLimit(c, `publish:${user.id}:${getClientIp(c)}`, 10, 3600);
+  if (limited) return limited;
+
   const formData = await c.req.formData();
+  if (!(await verifyTurnstile(c, formData.get('turnstileToken')))) {
+    return c.json({ error: 'Bot verification failed. Please try again.' }, 403);
+  }
   const title = String(formData.get('title') ?? '').trim().slice(0, 80);
   const description = String(formData.get('description') ?? '').trim().slice(0, 300);
   const notes = String(formData.get('notes') ?? '').trim().slice(0, 200) || 'Initial release';
@@ -654,11 +750,86 @@ app.get('/api/thumbnails/:slug', async (c) => {
   return new Response(object.body, { headers });
 });
 
+app.get('/api/games/:slug/download', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Unauthorized' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare(
+    'SELECT id, user_id, version FROM games WHERE slug = ?'
+  )
+    .bind(slug)
+    .first<{ id: number; user_id: number | null; version: number }>();
+
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+  if (game.user_id !== user.id) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  const ver = game.version || 1;
+  let prefix = `games/${slug}/v${ver}/`;
+  let listed = await c.env.GAMES_BUCKET.list({ prefix });
+
+  if (listed.objects.length === 0 && ver === 1) {
+    prefix = `games/${slug}/`;
+    listed = await c.env.GAMES_BUCKET.list({ prefix });
+  }
+
+  const files = listed.objects.filter((o) => {
+    const rel = o.key.slice(prefix.length);
+    return rel.length > 0 && !/^v\d+\//.test(rel);
+  });
+
+  if (files.length === 0) {
+    return c.json({ error: 'No files found for this game.' }, 404);
+  }
+
+  if (files.length === 1 && files[0].key.slice(prefix.length).toLowerCase() === 'index.html') {
+    const obj = await c.env.GAMES_BUCKET.get(files[0].key);
+    if (!obj) return c.json({ error: 'File not found.' }, 404);
+    const headers = new Headers();
+    headers.set('Content-Type', 'text/html; charset=utf-8');
+    headers.set(
+      'Content-Disposition',
+      `attachment; filename="${slug}-v${ver}.html"`
+    );
+    return new Response(obj.body, { headers });
+  }
+
+  const zipEntries: Record<string, Uint8Array> = {};
+  await Promise.all(
+    files.map(async (item) => {
+      const obj = await c.env.GAMES_BUCKET.get(item.key);
+      if (obj) {
+        zipEntries[item.key.slice(prefix.length)] = new Uint8Array(
+          await obj.arrayBuffer()
+        );
+      }
+    })
+  );
+
+  const zipped = zipSync(zipEntries);
+  const headers = new Headers();
+  headers.set('Content-Type', 'application/zip');
+  headers.set(
+    'Content-Disposition',
+    `attachment; filename="${slug}-v${ver}.zip"`
+  );
+  return new Response(new Uint8Array(zipped), { headers });
+});
+
 app.post('/api/games/:slug/vote', async (c) => {
   const user = await getSessionUser(c);
   if (!user) {
     return c.json({ error: 'Please log in to vote.' }, 401);
   }
+
+  const limited = await checkRateLimit(c, `vote:${user.id}`, 60, 300);
+  if (limited) return limited;
 
   const slug = c.req.param('slug');
   const body = (await c.req.json().catch(() => ({}))) as { vote?: number };
@@ -719,6 +890,9 @@ app.post('/api/games/:slug/comments', async (c) => {
   if (!user) {
     return c.json({ error: 'Please log in to comment.' }, 401);
   }
+
+  const limited = await checkRateLimit(c, `comment:${user.id}`, 20, 600);
+  if (limited) return limited;
 
   const slug = c.req.param('slug');
   const bodyObj = (await c.req.json().catch(() => ({}))) as { body?: string };
