@@ -1,0 +1,2 @@
+ALTER TABLE games ADD COLUMN thumbnail_key TEXT NOT NULL DEFAULT '';
+

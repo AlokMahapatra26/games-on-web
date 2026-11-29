@@ -21,9 +21,11 @@ type GameRow = {
   id: number;
   slug: string;
   title: string;
+  description: string;
   creator: string;
   user_id: number | null;
   entry_file: string;
+  thumbnail_key: string;
   version: number;
   created_at: string;
   likes_count: number;
@@ -245,9 +247,35 @@ async function uploadGameBundle(
   return { ok: true };
 }
 
+const THUMB_EXTS: Record<string, string> = {
+  'image/png': 'png',
+  'image/jpeg': 'jpg',
+  'image/webp': 'webp',
+  'image/gif': 'gif',
+};
+
+async function uploadThumbnail(
+  file: File,
+  slug: string,
+  bucket: R2Bucket
+): Promise<{ ok: true; key: string } | { ok: false; error: string }> {
+  if (file.size > 2 * 1024 * 1024) {
+    return { ok: false, error: 'Thumbnail must be under 2 MB.' };
+  }
+  const ext = THUMB_EXTS[file.type];
+  if (!ext) {
+    return { ok: false, error: 'Thumbnail must be PNG, JPG, WebP, or GIF.' };
+  }
+  const key = `thumbnails/${slug}-${crypto.randomUUID().slice(0, 6)}.${ext}`;
+  await bucket.put(key, await file.arrayBuffer(), {
+    httpMetadata: { contentType: file.type },
+  });
+  return { ok: true, key };
+}
+
 const GAME_SELECT_SQL = `
   SELECT
-    g.id, g.slug, g.title, g.creator, g.user_id, g.entry_file, g.version, g.created_at,
+    g.id, g.slug, g.title, g.description, g.creator, g.user_id, g.entry_file, g.thumbnail_key, g.version, g.created_at,
     COALESCE((SELECT COUNT(*) FROM game_votes v WHERE v.game_id = g.id AND v.vote = 1), 0) AS likes_count,
     COALESCE((SELECT COUNT(*) FROM game_votes v WHERE v.game_id = g.id AND v.vote = -1), 0) AS dislikes_count,
     COALESCE((SELECT COUNT(*) FROM game_comments c WHERE c.game_id = g.id), 0) AS comments_count
@@ -417,6 +445,7 @@ app.post('/api/games', async (c) => {
 
   const formData = await c.req.formData();
   const title = String(formData.get('title') ?? '').trim().slice(0, 80);
+  const description = String(formData.get('description') ?? '').trim().slice(0, 300);
   const notes = String(formData.get('notes') ?? '').trim().slice(0, 200) || 'Initial release';
 
   if (!title) {
@@ -429,10 +458,20 @@ app.post('/api/games', async (c) => {
     return c.json({ error: uploadRes.error }, 400);
   }
 
+  let thumbnailKey = '';
+  const thumbFile = formData.get('thumbnail');
+  if (thumbFile instanceof File && thumbFile.size > 0) {
+    const thumbRes = await uploadThumbnail(thumbFile, slug, c.env.GAMES_BUCKET);
+    if (!thumbRes.ok) {
+      return c.json({ error: thumbRes.error }, 400);
+    }
+    thumbnailKey = thumbRes.key;
+  }
+
   const insertRes = await c.env.DB.prepare(
-    'INSERT INTO games (slug, title, creator, user_id, entry_file, version) VALUES (?, ?, ?, ?, ?, 1)'
+    'INSERT INTO games (slug, title, description, creator, user_id, entry_file, thumbnail_key, version) VALUES (?, ?, ?, ?, ?, ?, ?, 1)'
   )
-    .bind(slug, title, user.username, user.id, 'index.html')
+    .bind(slug, title, description, user.username, user.id, 'index.html', thumbnailKey)
     .run();
 
   const gameId = Number(insertRes.meta.last_row_id);
@@ -502,6 +541,117 @@ app.post('/api/games/:slug/versions', async (c) => {
   ]);
 
   return c.json({ game: updatedGame, versions: versions ?? [] }, 201);
+});
+
+app.patch('/api/games/:slug', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Please log in to edit a game.' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare(
+    'SELECT id, user_id FROM games WHERE slug = ?'
+  )
+    .bind(slug)
+    .first<{ id: number; user_id: number | null }>();
+
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+  if (game.user_id !== user.id) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  const body = (await c.req.json().catch(() => ({}))) as {
+    title?: string;
+    description?: string;
+  };
+  const title = String(body.title ?? '').trim().slice(0, 80);
+  const description = String(body.description ?? '').trim().slice(0, 300);
+
+  if (!title) {
+    return c.json({ error: 'Game title is required.' }, 400);
+  }
+
+  await c.env.DB.prepare('UPDATE games SET title = ?, description = ? WHERE id = ?')
+    .bind(title, description, game.id)
+    .run();
+
+  const updated = await c.env.DB.prepare(`${GAME_SELECT_SQL} WHERE g.id = ?`)
+    .bind(game.id)
+    .first<GameRow>();
+
+  return c.json({ game: updated });
+});
+
+app.post('/api/games/:slug/thumbnail', async (c) => {
+  const user = await getSessionUser(c);
+  if (!user) {
+    return c.json({ error: 'Please log in to update thumbnail.' }, 401);
+  }
+
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare(
+    'SELECT id, user_id, thumbnail_key FROM games WHERE slug = ?'
+  )
+    .bind(slug)
+    .first<{ id: number; user_id: number | null; thumbnail_key: string }>();
+
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+  if (game.user_id !== user.id) {
+    return c.json({ error: 'Forbidden' }, 403);
+  }
+
+  const formData = await c.req.formData();
+  const thumbFile = formData.get('thumbnail');
+  if (!(thumbFile instanceof File) || thumbFile.size === 0) {
+    return c.json({ error: 'Please select an image file.' }, 400);
+  }
+
+  const thumbRes = await uploadThumbnail(thumbFile, slug, c.env.GAMES_BUCKET);
+  if (!thumbRes.ok) {
+    return c.json({ error: thumbRes.error }, 400);
+  }
+
+  if (game.thumbnail_key) {
+    await c.env.GAMES_BUCKET.delete(game.thumbnail_key);
+  }
+
+  await c.env.DB.prepare('UPDATE games SET thumbnail_key = ? WHERE id = ?')
+    .bind(thumbRes.key, game.id)
+    .run();
+
+  const updated = await c.env.DB.prepare(`${GAME_SELECT_SQL} WHERE g.id = ?`)
+    .bind(game.id)
+    .first<GameRow>();
+
+  return c.json({ game: updated });
+});
+
+app.get('/api/thumbnails/:slug', async (c) => {
+  const slug = c.req.param('slug');
+  const game = await c.env.DB.prepare(
+    'SELECT thumbnail_key FROM games WHERE slug = ?'
+  )
+    .bind(slug)
+    .first<{ thumbnail_key: string }>();
+
+  if (!game?.thumbnail_key) {
+    return c.text('Not found', 404);
+  }
+
+  const object = await c.env.GAMES_BUCKET.get(game.thumbnail_key);
+  if (!object) {
+    return c.text('Not found', 404);
+  }
+
+  const headers = new Headers();
+  headers.set('Content-Type', object.httpMetadata?.contentType || 'image/png');
+  headers.set('Cache-Control', 'public, max-age=86400');
+  return new Response(object.body, { headers });
 });
 
 app.post('/api/games/:slug/vote', async (c) => {
@@ -631,10 +781,10 @@ app.delete('/api/games/:slug', async (c) => {
 
   const slug = c.req.param('slug');
   const game = await c.env.DB.prepare(
-    'SELECT id, user_id FROM games WHERE slug = ?'
+    'SELECT id, user_id, thumbnail_key FROM games WHERE slug = ?'
   )
     .bind(slug)
-    .first<{ id: number; user_id: number | null }>();
+    .first<{ id: number; user_id: number | null; thumbnail_key: string }>();
 
   if (!game) {
     return c.json({ error: 'Game not found' }, 404);
@@ -644,6 +794,10 @@ app.delete('/api/games/:slug', async (c) => {
   }
 
   await c.env.DB.prepare('DELETE FROM games WHERE id = ?').bind(game.id).run();
+
+  if (game.thumbnail_key) {
+    await c.env.GAMES_BUCKET.delete(game.thumbnail_key);
+  }
 
   const listed = await c.env.GAMES_BUCKET.list({ prefix: `games/${slug}/` });
   if (listed.objects.length > 0) {

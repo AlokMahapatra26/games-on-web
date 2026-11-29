@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { unzipSync } from 'fflate';
-import { MessageSquare, ThumbsDown, ThumbsUp } from 'lucide-react';
+import { Gamepad2, MessageSquare, ThumbsDown, ThumbsUp } from 'lucide-react';
 
 type User = {
   id: number;
@@ -12,9 +12,11 @@ type Game = {
   id: number;
   slug: string;
   title: string;
+  description: string;
   creator: string;
   user_id: number | null;
   entry_file: string;
+  thumbnail_key: string;
   version: number;
   created_at: string;
   likes_count: number;
@@ -119,8 +121,7 @@ export default function App() {
               navigate('/');
             }}
           >
-            <span className="brand-mark" />
-            <span>HTML Games</span>
+            <span>Games On Web</span>
           </a>
 
           <div className="nav-actions">
@@ -199,6 +200,26 @@ export default function App() {
   );
 }
 
+function GameThumbnail({ game }: { game: Game }) {
+  if (game.thumbnail_key) {
+    return (
+      <div className="card-thumb-wrap">
+        <img
+          className="card-thumb"
+          src={`/api/thumbnails/${encodeURIComponent(game.slug)}?k=${encodeURIComponent(game.thumbnail_key)}`}
+          alt={game.title}
+          loading="lazy"
+        />
+      </div>
+    );
+  }
+  return (
+    <div className="card-thumb-wrap card-thumb-empty">
+      <Gamepad2 size={28} />
+    </div>
+  );
+}
+
 function HomePage({ user }: { user: User | null }) {
   const [games, setGames] = useState<Game[]>([]);
   const [loading, setLoading] = useState(true);
@@ -236,34 +257,38 @@ function HomePage({ user }: { user: User | null }) {
         <div className="grid">
           {games.map((g) => (
             <div key={g.id} className="card">
-              <div>
-                <div className="card-top-row">
-                  <h2 className="card-title">{g.title}</h2>
-                  <span className="badge">v{g.version}</span>
+              <GameThumbnail game={g} />
+              <div className="card-body">
+                <div>
+                  <div className="card-top-row">
+                    <h2 className="card-title">{g.title}</h2>
+                    <span className="badge">v{g.version}</span>
+                  </div>
+                  <div className="card-meta">by {g.creator}</div>
+                  {g.description && <p className="card-desc">{g.description}</p>}
+                  <div className="card-stats">
+                    <span className="stat-item">
+                      <ThumbsUp size={14} /> {g.likes_count}
+                    </span>
+                    <span className="stat-item">
+                      <ThumbsDown size={14} /> {g.dislikes_count}
+                    </span>
+                    <span className="stat-item">
+                      <MessageSquare size={14} /> {g.comments_count}
+                    </span>
+                  </div>
                 </div>
-                <div className="card-meta">by {g.creator}</div>
-                <div className="card-stats">
-                  <span className="stat-item">
-                    <ThumbsUp size={14} /> {g.likes_count}
-                  </span>
-                  <span className="stat-item">
-                    <ThumbsDown size={14} /> {g.dislikes_count}
-                  </span>
-                  <span className="stat-item">
-                    <MessageSquare size={14} /> {g.comments_count}
-                  </span>
-                </div>
+                <a
+                  href={`/play/${g.slug}`}
+                  className="btn btn-red"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    navigate(`/play/${g.slug}`);
+                  }}
+                >
+                  Play
+                </a>
               </div>
-              <a
-                href={`/play/${g.slug}`}
-                className="btn btn-red"
-                onClick={(e) => {
-                  e.preventDefault();
-                  navigate(`/play/${g.slug}`);
-                }}
-              >
-                Play
-              </a>
             </div>
           ))}
         </div>
@@ -434,7 +459,9 @@ function PublishPage({
   authLoaded: boolean;
 }) {
   const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
   const [notes, setNotes] = useState('');
+  const [thumbnailFile, setThumbnailFile] = useState<File | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState('');
@@ -482,7 +509,9 @@ function PublishPage({
       const extracted = await extractUploadFiles(selectedFile);
       const formData = new FormData();
       formData.append('title', title.trim());
+      if (description.trim()) formData.append('description', description.trim());
       if (notes.trim()) formData.append('notes', notes.trim());
+      if (thumbnailFile) formData.append('thumbnail', thumbnailFile);
 
       for (const item of extracted) {
         formData.append('files', item.blob, item.path);
@@ -540,6 +569,21 @@ function PublishPage({
         </div>
 
         <div className="field">
+          <label className="label" htmlFor="description">
+            Description <span className="muted">(optional)</span>
+          </label>
+          <textarea
+            id="description"
+            className="input"
+            rows={2}
+            placeholder="Short description or controls..."
+            maxLength={300}
+            value={description}
+            onChange={(e) => setDescription(e.target.value)}
+          />
+        </div>
+
+        <div className="field">
           <label className="label" htmlFor="notes">
             Version Notes <span className="muted">(optional)</span>
           </label>
@@ -552,6 +596,31 @@ function PublishPage({
             value={notes}
             onChange={(e) => setNotes(e.target.value)}
           />
+        </div>
+
+        <div className="field">
+          <label className="label" htmlFor="thumb-file">
+            Thumbnail Image <span className="muted">(optional, PNG/JPG/WebP/GIF)</span>
+          </label>
+          <label className="dropzone" style={{ display: 'block', padding: '14px 16px' }}>
+            <input
+              id="thumb-file"
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif"
+              style={{ display: 'none' }}
+              onChange={(e) => setThumbnailFile(e.target.files?.[0] ?? null)}
+            />
+            {thumbnailFile ? (
+              <span>
+                <strong>{thumbnailFile.name}</strong>{' '}
+                <span className="muted">
+                  ({(thumbnailFile.size / 1024).toFixed(1)} KB)
+                </span>
+              </span>
+            ) : (
+              <span className="muted">Click to choose a cover image</span>
+            )}
+          </label>
         </div>
 
         <div className="field">
@@ -602,6 +671,12 @@ function ProfilePage({
   const [games, setGames] = useState<Game[]>([]);
   const [loading, setLoading] = useState(true);
   const [deletingSlug, setDeletingSlug] = useState<string | null>(null);
+  const [editingGame, setEditingGame] = useState<Game | null>(null);
+  const [editTitle, setEditTitle] = useState('');
+  const [editDescription, setEditDescription] = useState('');
+  const [editThumbnail, setEditThumbnail] = useState<File | null>(null);
+  const [editError, setEditError] = useState('');
+  const [savingEdit, setSavingEdit] = useState(false);
   const [updatingGame, setUpdatingGame] = useState<Game | null>(null);
   const [updateFile, setUpdateFile] = useState<File | null>(null);
   const [updateNotes, setUpdateNotes] = useState('');
@@ -674,6 +749,54 @@ function ProfilePage({
     }
   }
 
+  async function handleSaveEdit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingGame) return;
+    if (!editTitle.trim()) {
+      setEditError('Game title is required.');
+      return;
+    }
+    setEditError('');
+    setSavingEdit(true);
+    try {
+      const res = await fetch(`/api/games/${encodeURIComponent(editingGame.slug)}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: editTitle.trim(),
+          description: editDescription.trim(),
+        }),
+      });
+      const data = (await res.json()) as { game?: Game; error?: string };
+      if (!res.ok || !data.game) {
+        throw new Error(data.error || 'Failed to update game.');
+      }
+      let latestGame = data.game;
+
+      if (editThumbnail) {
+        const thumbForm = new FormData();
+        thumbForm.append('thumbnail', editThumbnail);
+        const thumbRes = await fetch(
+          `/api/games/${encodeURIComponent(editingGame.slug)}/thumbnail`,
+          { method: 'POST', body: thumbForm }
+        );
+        const thumbData = (await thumbRes.json()) as { game?: Game; error?: string };
+        if (!thumbRes.ok || !thumbData.game) {
+          throw new Error(thumbData.error || 'Failed to upload thumbnail.');
+        }
+        latestGame = thumbData.game;
+      }
+
+      setGames((prev) => prev.map((g) => (g.slug === latestGame.slug ? latestGame : g)));
+      setEditingGame(null);
+      setEditThumbnail(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : 'Save failed.');
+    } finally {
+      setSavingEdit(false);
+    }
+  }
+
   if (!authLoaded) {
     return <p className="muted">Loading...</p>;
   }
@@ -710,6 +833,86 @@ function ProfilePage({
           {loading ? 'Loading...' : `${games.length} published game${games.length === 1 ? '' : 's'}`}
         </span>
       </div>
+
+      {editingGame && (
+        <div className="form-card" style={{ maxWidth: '100%', marginBottom: 24 }}>
+          <div className="page-header" style={{ marginBottom: 14 }}>
+            <h2 style={{ margin: 0, fontSize: 17 }}>Edit {editingGame.title}</h2>
+            <button
+              className="btn btn-outline"
+              onClick={() => {
+                setEditingGame(null);
+                setEditError('');
+              }}
+            >
+              Cancel
+            </button>
+          </div>
+
+          {editError && <div className="error-box">{editError}</div>}
+
+          <form onSubmit={handleSaveEdit}>
+            <div className="field">
+              <label className="label" htmlFor="edit-title">
+                Game Title
+              </label>
+              <input
+                id="edit-title"
+                className="input"
+                type="text"
+                maxLength={80}
+                value={editTitle}
+                onChange={(e) => setEditTitle(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label className="label" htmlFor="edit-description">
+                Description
+              </label>
+              <textarea
+                id="edit-description"
+                className="input"
+                rows={2}
+                placeholder="Short description or controls..."
+                maxLength={300}
+                value={editDescription}
+                onChange={(e) => setEditDescription(e.target.value)}
+              />
+            </div>
+
+            <div className="field">
+              <label className="label" htmlFor="edit-thumb">
+                New Thumbnail <span className="muted">(optional)</span>
+              </label>
+              <label className="dropzone" style={{ display: 'block', padding: '14px 16px' }}>
+                <input
+                  id="edit-thumb"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp,image/gif"
+                  style={{ display: 'none' }}
+                  onChange={(e) => setEditThumbnail(e.target.files?.[0] ?? null)}
+                />
+                {editThumbnail ? (
+                  <span>
+                    <strong>{editThumbnail.name}</strong>{' '}
+                    <span className="muted">
+                      ({(editThumbnail.size / 1024).toFixed(1)} KB)
+                    </span>
+                  </span>
+                ) : (
+                  <span className="muted">Click to replace cover image</span>
+                )}
+              </label>
+            </div>
+
+            <button type="submit" className="btn btn-red" disabled={savingEdit}>
+              {savingEdit ? 'Saving...' : 'Save Changes'}
+            </button>
+          </form>
+        </div>
+      )}
 
       {updatingGame && (
         <div className="form-card" style={{ maxWidth: '100%', marginBottom: 24 }}>
@@ -785,53 +988,71 @@ function ProfilePage({
         <div className="grid">
           {games.map((g) => (
             <div key={g.id} className="card">
-              <div>
-                <div className="card-top-row">
-                  <h2 className="card-title">{g.title}</h2>
-                  <span className="badge">v{g.version}</span>
+              <GameThumbnail game={g} />
+              <div className="card-body">
+                <div>
+                  <div className="card-top-row">
+                    <h2 className="card-title">{g.title}</h2>
+                    <span className="badge">v{g.version}</span>
+                  </div>
+                  {g.description && <p className="card-desc">{g.description}</p>}
+                  <div className="card-stats">
+                    <span className="stat-item">
+                      <ThumbsUp size={14} /> {g.likes_count}
+                    </span>
+                    <span className="stat-item">
+                      <ThumbsDown size={14} /> {g.dislikes_count}
+                    </span>
+                    <span className="stat-item">
+                      <MessageSquare size={14} /> {g.comments_count}
+                    </span>
+                  </div>
                 </div>
-                <div className="card-stats">
-                  <span className="stat-item">
-                    <ThumbsUp size={14} /> {g.likes_count}
-                  </span>
-                  <span className="stat-item">
-                    <ThumbsDown size={14} /> {g.dislikes_count}
-                  </span>
-                  <span className="stat-item">
-                    <MessageSquare size={14} /> {g.comments_count}
-                  </span>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <a
+                    href={`/play/${g.slug}`}
+                    className="btn btn-red"
+                    style={{ flex: 1 }}
+                    onClick={(e) => {
+                      e.preventDefault();
+                      navigate(`/play/${g.slug}`);
+                    }}
+                  >
+                    Play
+                  </a>
+                  <button
+                    className="btn btn-outline"
+                    onClick={() => {
+                      setUpdatingGame(null);
+                      setEditingGame(g);
+                      setEditTitle(g.title);
+                      setEditDescription(g.description ?? '');
+                      setEditThumbnail(null);
+                      setEditError('');
+                    }}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    className="btn btn-outline"
+                    onClick={() => {
+                      setEditingGame(null);
+                      setUpdatingGame(g);
+                      setUpdateFile(null);
+                      setUpdateNotes('');
+                      setUpdateError('');
+                    }}
+                  >
+                    Update
+                  </button>
+                  <button
+                    className="btn btn-outline"
+                    disabled={deletingSlug === g.slug}
+                    onClick={() => handleDelete(g)}
+                  >
+                    {deletingSlug === g.slug ? '...' : 'Delete'}
+                  </button>
                 </div>
-              </div>
-              <div style={{ display: 'flex', gap: 8 }}>
-                <a
-                  href={`/play/${g.slug}`}
-                  className="btn btn-red"
-                  style={{ flex: 1 }}
-                  onClick={(e) => {
-                    e.preventDefault();
-                    navigate(`/play/${g.slug}`);
-                  }}
-                >
-                  Play
-                </a>
-                <button
-                  className="btn btn-outline"
-                  onClick={() => {
-                    setUpdatingGame(g);
-                    setUpdateFile(null);
-                    setUpdateNotes('');
-                    setUpdateError('');
-                  }}
-                >
-                  Update
-                </button>
-                <button
-                  className="btn btn-outline"
-                  disabled={deletingSlug === g.slug}
-                  onClick={() => handleDelete(g)}
-                >
-                  {deletingSlug === g.slug ? '...' : 'Delete'}
-                </button>
               </div>
             </div>
           ))}
@@ -974,6 +1195,12 @@ function PlayPage({ slug, user }: { slug: string; user: User | null }) {
           Fullscreen
         </button>
       </div>
+
+      {game.description && (
+        <p style={{ margin: '0 0 14px', fontSize: 14, color: 'var(--body)' }}>
+          {game.description}
+        </p>
+      )}
 
       <div className="play-frame-wrap">
         <iframe
