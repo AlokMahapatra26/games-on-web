@@ -549,6 +549,70 @@ a {
   text-decoration: underline;
 }
 
+.discover-bar {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+
+.search-wrap {
+  position: relative;
+  flex: 1;
+}
+
+.search-icon {
+  position: absolute;
+  left: 12px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.search-input {
+  padding-left: 34px;
+}
+
+.sort-select {
+  width: 150px;
+  flex-shrink: 0;
+}
+
+.category-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 20px;
+}
+
+.pill-btn {
+  padding: 5px 12px;
+  border-radius: 9999px;
+  font-family: var(--font-sans);
+  font-size: 13px;
+  font-weight: 500;
+  background: var(--surface);
+  color: var(--body);
+  border: 1px solid var(--hairline);
+  cursor: pointer;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.pill-btn:hover {
+  border-color: var(--faint);
+  color: var(--ink);
+}
+
+.pill-btn-active {
+  background: var(--primary);
+  color: var(--on-primary);
+  border-color: var(--primary);
+}
+
+.pill-btn-active:hover {
+  color: var(--on-primary);
+}
+
 .profile-banner {
   border: 1px solid var(--hairline);
   border-radius: 12px;

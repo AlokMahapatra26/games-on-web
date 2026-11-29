@@ -27,6 +27,8 @@ type GameRow = {
   slug: string;
   title: string;
   description: string;
+  category: string;
+  plays: number;
   creator: string;
   user_id: number | null;
   entry_file: string;
@@ -37,6 +39,20 @@ type GameRow = {
   dislikes_count: number;
   comments_count: number;
 };
+
+const VALID_CATEGORIES = new Set([
+  'Action',
+  'Arcade',
+  'Puzzle',
+  'Strategy',
+  'Racing',
+  'Other',
+]);
+
+function normalizeCategory(raw: unknown): string {
+  const val = String(raw ?? '').trim();
+  return VALID_CATEGORIES.has(val) ? val : 'Arcade';
+}
 
 type CommentRow = {
   id: number;
@@ -462,7 +478,7 @@ async function uploadThumbnail(
 
 const GAME_SELECT_SQL = `
   SELECT
-    g.id, g.slug, g.title, g.description, g.creator, g.user_id, g.entry_file, g.thumbnail_key, g.version, g.created_at,
+    g.id, g.slug, g.title, g.description, g.category, g.plays, g.creator, g.user_id, g.entry_file, g.thumbnail_key, g.version, g.created_at,
     COALESCE((SELECT COUNT(*) FROM game_votes v WHERE v.game_id = g.id AND v.vote = 1), 0) AS likes_count,
     COALESCE((SELECT COUNT(*) FROM game_votes v WHERE v.game_id = g.id AND v.vote = -1), 0) AS dislikes_count,
     COALESCE((SELECT COUNT(*) FROM game_comments c WHERE c.game_id = g.id), 0) AS comments_count
@@ -654,9 +670,39 @@ async function purgeGamesFeedCache(c: Context<{ Bindings: Bindings }>) {
 
 app.get('/api/games', async (c) => {
   return withEdgeCache(c, async () => {
-    const { results } = await c.env.DB.prepare(
-      `${GAME_SELECT_SQL} ORDER BY g.id DESC LIMIT 100`
-    ).all<GameRow>();
+    const q = String(c.req.query('q') ?? '').trim().slice(0, 80);
+    const category = String(c.req.query('category') ?? '').trim();
+    const sort = String(c.req.query('sort') ?? 'newest');
+
+    const where: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (q) {
+      where.push('(g.title LIKE ? OR g.description LIKE ? OR g.creator LIKE ?)');
+      const pattern = `%${q}%`;
+      params.push(pattern, pattern, pattern);
+    }
+    if (category && VALID_CATEGORIES.has(category)) {
+      where.push('g.category = ?');
+      params.push(category);
+    }
+
+    const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+    const orderBy =
+      sort === 'plays'
+        ? 'ORDER BY g.plays DESC, g.id DESC'
+        : sort === 'top'
+        ? 'ORDER BY (likes_count - dislikes_count) DESC, g.plays DESC, g.id DESC'
+        : 'ORDER BY g.id DESC';
+
+    const stmt = c.env.DB.prepare(
+      `${GAME_SELECT_SQL} ${whereClause} ${orderBy} LIMIT 100`
+    );
+    const { results } =
+      params.length > 0
+        ? await stmt.bind(...params).all<GameRow>()
+        : await stmt.all<GameRow>();
+
     return new Response(JSON.stringify({ games: results ?? [] }), {
       headers: {
         'Content-Type': 'application/json; charset=utf-8',
@@ -733,6 +779,7 @@ app.post('/api/games', async (c) => {
   }
   const title = String(formData.get('title') ?? '').trim().slice(0, 80);
   const description = String(formData.get('description') ?? '').trim().slice(0, 300);
+  const category = normalizeCategory(formData.get('category'));
   const notes = String(formData.get('notes') ?? '').trim().slice(0, 200) || 'Initial release';
 
   if (!title) {
@@ -756,9 +803,9 @@ app.post('/api/games', async (c) => {
   }
 
   const insertRes = await c.env.DB.prepare(
-    'INSERT INTO games (slug, title, description, creator, user_id, entry_file, thumbnail_key, version) VALUES (?, ?, ?, ?, ?, ?, ?, 1)'
+    'INSERT INTO games (slug, title, description, category, creator, user_id, entry_file, thumbnail_key, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1)'
   )
-    .bind(slug, title, description, user.username, user.id, 'index.html', thumbnailKey)
+    .bind(slug, title, description, category, user.username, user.id, 'index.html', thumbnailKey)
     .run();
 
   const gameId = Number(insertRes.meta.last_row_id);
@@ -860,16 +907,18 @@ app.patch('/api/games/:slug', async (c) => {
   const body = (await c.req.json().catch(() => ({}))) as {
     title?: string;
     description?: string;
+    category?: string;
   };
   const title = String(body.title ?? '').trim().slice(0, 80);
   const description = String(body.description ?? '').trim().slice(0, 300);
+  const category = normalizeCategory(body.category);
 
   if (!title) {
     return c.json({ error: 'Game title is required.' }, 400);
   }
 
-  await c.env.DB.prepare('UPDATE games SET title = ?, description = ? WHERE id = ?')
-    .bind(title, description, game.id)
+  await c.env.DB.prepare('UPDATE games SET title = ?, description = ?, category = ? WHERE id = ?')
+    .bind(title, description, category, game.id)
     .run();
 
   const updated = await c.env.DB.prepare(`${GAME_SELECT_SQL} WHERE g.id = ?`)
@@ -1030,6 +1079,23 @@ app.get('/api/games/:slug/download', async (c) => {
     `attachment; filename="${slug}-v${ver}.zip"`
   );
   return new Response(new Uint8Array(zipped), { headers });
+});
+
+app.post('/api/games/:slug/play', async (c) => {
+  const slug = c.req.param('slug');
+  const limited = await checkRateLimit(c, `play:${getClientIp(c)}:${slug}`, 10, 3600);
+  if (limited) return limited;
+
+  const game = await c.env.DB.prepare(
+    'UPDATE games SET plays = plays + 1 WHERE slug = ? RETURNING plays'
+  )
+    .bind(slug)
+    .first<{ plays: number }>();
+
+  if (!game) {
+    return c.json({ error: 'Game not found' }, 404);
+  }
+  return c.json({ plays: game.plays });
 });
 
 app.post('/api/games/:slug/vote', async (c) => {

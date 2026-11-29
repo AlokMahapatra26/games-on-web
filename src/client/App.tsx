@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { unzipSync } from 'fflate';
-import { Download, Gamepad2, LogOut, MessageSquare, Moon, Pencil, Play, Plus, RefreshCw, Shield, Sun, ThumbsDown, ThumbsUp, Trash2, Upload, User as UserIcon } from 'lucide-react';
+import { Download, Gamepad2, LogOut, MessageSquare, Moon, Pencil, Play, Plus, RefreshCw, Search, Shield, Sun, ThumbsDown, ThumbsUp, Trash2, Upload, User as UserIcon } from 'lucide-react';
 
 type User = {
   id: number;
@@ -13,6 +13,8 @@ type Game = {
   slug: string;
   title: string;
   description: string;
+  category: string;
+  plays: number;
   creator: string;
   user_id: number | null;
   entry_file: string;
@@ -23,6 +25,8 @@ type Game = {
   dislikes_count: number;
   comments_count: number;
 };
+
+const CATEGORIES = ['Action', 'Arcade', 'Puzzle', 'Strategy', 'Racing', 'Other'] as const;
 
 type Comment = {
   id: number;
@@ -345,35 +349,95 @@ function GameThumbnail({ game, showHoverPlay }: { game: Game; showHoverPlay?: bo
 function HomePage({ user }: { user: User | null }) {
   const [games, setGames] = useState<Game[]>([]);
   const [loading, setLoading] = useState(true);
+  const [query, setQuery] = useState('');
+  const [debouncedQuery, setDebouncedQuery] = useState('');
+  const [category, setCategory] = useState('All');
+  const [sort, setSort] = useState<'newest' | 'plays' | 'top'>('newest');
 
   useEffect(() => {
-    fetch('/api/games')
+    const t = setTimeout(() => setDebouncedQuery(query.trim()), 250);
+    return () => clearTimeout(t);
+  }, [query]);
+
+  useEffect(() => {
+    setLoading(true);
+    const params = new URLSearchParams();
+    if (debouncedQuery) params.set('q', debouncedQuery);
+    if (category !== 'All') params.set('category', category);
+    if (sort !== 'newest') params.set('sort', sort);
+    const qs = params.toString();
+
+    fetch(`/api/games${qs ? `?${qs}` : ''}`)
       .then((r) => r.json() as Promise<{ games?: Game[] }>)
       .then((data) => setGames(data.games ?? []))
       .finally(() => setLoading(false));
-  }, []);
+  }, [debouncedQuery, category, sort]);
 
   return (
     <div>
-      <div className="page-header">
+      <div className="page-header" style={{ marginBottom: 16 }}>
         <h1 className="page-title">All Games</h1>
         <span className="muted">
           {loading ? 'Loading...' : `${games.length} game${games.length === 1 ? '' : 's'}`}
         </span>
       </div>
 
+      <div className="discover-bar">
+        <div className="search-wrap">
+          <Search size={15} className="search-icon" />
+          <input
+            className="input search-input"
+            type="search"
+            placeholder="Search games or creators..."
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+          />
+        </div>
+        <select
+          className="input sort-select"
+          value={sort}
+          onChange={(e) => setSort(e.target.value as 'newest' | 'plays' | 'top')}
+          aria-label="Sort games"
+        >
+          <option value="newest">Newest</option>
+          <option value="plays">Most Played</option>
+          <option value="top">Top Rated</option>
+        </select>
+      </div>
+
+      <div className="category-pills">
+        {['All', ...CATEGORIES].map((cat) => (
+          <button
+            key={cat}
+            type="button"
+            className={`pill-btn ${category === cat ? 'pill-btn-active' : ''}`}
+            onClick={() => setCategory(cat)}
+          >
+            {cat}
+          </button>
+        ))}
+      </div>
+
       {!loading && games.length === 0 ? (
         <div className="empty-box">
-          <p style={{ margin: '0 0 12px', fontWeight: 600 }}>No games published yet.</p>
-          <p className="muted" style={{ margin: '0 0 18px' }}>
-            Be the first to upload an HTML game.
+          <p style={{ margin: '0 0 12px', fontWeight: 600 }}>
+            {debouncedQuery || category !== 'All'
+              ? 'No games match your filter.'
+              : 'No games published yet.'}
           </p>
-          <button
-            className="btn btn-red"
-            onClick={() => navigate(user ? '/publish' : '/signup')}
-          >
-            {user ? '+ Publish Game' : 'Create Account to Publish'}
-          </button>
+          {!debouncedQuery && category === 'All' && (
+            <>
+              <p className="muted" style={{ margin: '0 0 18px' }}>
+                Be the first to upload an HTML game.
+              </p>
+              <button
+                className="btn btn-red"
+                onClick={() => navigate(user ? '/publish' : '/signup')}
+              >
+                {user ? '+ Publish Game' : 'Create Account to Publish'}
+              </button>
+            </>
+          )}
         </div>
       ) : (
         <div className="grid">
@@ -390,7 +454,10 @@ function HomePage({ user }: { user: User | null }) {
               <GameThumbnail game={g} showHoverPlay />
               <div className="card-body">
                 <div>
-                  <h2 className="card-title">{g.title}</h2>
+                  <div className="card-top-row">
+                    <h2 className="card-title">{g.title}</h2>
+                    <span className="muted" style={{ fontSize: 11 }}>{g.category}</span>
+                  </div>
                   {g.description && <p className="card-desc">{g.description}</p>}
                 </div>
                 <div className="card-footer">
@@ -400,15 +467,15 @@ function HomePage({ user }: { user: User | null }) {
                     </span>
                     {g.creator}
                   </span>
-                  <div className="card-stats" style={{ marginTop: 0 }}>
-                    <span className="stat-item">
-                      <ThumbsUp size={13} /> {g.likes_count}
+                  <div className="card-stats" style={{ marginTop: 0, gap: 10 }}>
+                    <span className="stat-item" title="Plays">
+                      <Play size={12} /> {g.plays}
                     </span>
-                    <span className="stat-item">
-                      <ThumbsDown size={13} /> {g.dislikes_count}
+                    <span className="stat-item" title="Likes">
+                      <ThumbsUp size={12} /> {g.likes_count}
                     </span>
-                    <span className="stat-item">
-                      <MessageSquare size={13} /> {g.comments_count}
+                    <span className="stat-item" title="Comments">
+                      <MessageSquare size={12} /> {g.comments_count}
                     </span>
                   </div>
                 </div>
@@ -593,6 +660,7 @@ function PublishPage({
 }) {
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
+  const [category, setCategory] = useState<string>('Arcade');
   const [notes, setNotes] = useState('');
   const [thumbnailFile, setThumbnailFile] = useState<File | null>(null);
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
@@ -643,6 +711,7 @@ function PublishPage({
       const extracted = await extractUploadFiles(selectedFile);
       const formData = new FormData();
       formData.append('title', title.trim());
+      formData.append('category', category);
       if (description.trim()) formData.append('description', description.trim());
       if (notes.trim()) formData.append('notes', notes.trim());
       if (thumbnailFile) formData.append('thumbnail', thumbnailFile);
@@ -701,6 +770,22 @@ function PublishPage({
             onChange={(e) => setTitle(e.target.value)}
             required
           />
+        </div>
+
+        <div className="field">
+          <label className="label" htmlFor="category">
+            Category
+          </label>
+          <select
+            id="category"
+            className="input"
+            value={category}
+            onChange={(e) => setCategory(e.target.value)}
+          >
+            {CATEGORIES.map((cat) => (
+              <option key={cat} value={cat}>{cat}</option>
+            ))}
+          </select>
         </div>
 
         <div className="field">
@@ -829,6 +914,7 @@ function ProfilePage({
   const [editingGame, setEditingGame] = useState<Game | null>(null);
   const [editTitle, setEditTitle] = useState('');
   const [editDescription, setEditDescription] = useState('');
+  const [editCategory, setEditCategory] = useState('Arcade');
   const [editThumbnail, setEditThumbnail] = useState<File | null>(null);
   const [editError, setEditError] = useState('');
   const [savingEdit, setSavingEdit] = useState(false);
@@ -939,6 +1025,7 @@ function ProfilePage({
         body: JSON.stringify({
           title: editTitle.trim(),
           description: editDescription.trim(),
+          category: editCategory,
         }),
       });
       const data = (await res.json()) as { game?: Game; error?: string };
@@ -1078,6 +1165,22 @@ function ProfilePage({
                 onChange={(e) => setEditTitle(e.target.value)}
                 required
               />
+            </div>
+
+            <div className="field">
+              <label className="label" htmlFor="edit-category">
+                Category
+              </label>
+              <select
+                id="edit-category"
+                className="input"
+                value={editCategory}
+                onChange={(e) => setEditCategory(e.target.value)}
+              >
+                {CATEGORIES.map((cat) => (
+                  <option key={cat} value={cat}>{cat}</option>
+                ))}
+              </select>
             </div>
 
             <div className="field">
@@ -1268,6 +1371,7 @@ function ProfilePage({
                     setEditingGame(g);
                     setEditTitle(g.title);
                     setEditDescription(g.description ?? '');
+                    setEditCategory(g.category || 'Arcade');
                     setEditThumbnail(null);
                     setEditError('');
                   }}
@@ -1337,6 +1441,14 @@ function PlayPage({ slug, user }: { slug: string; user: User | null }) {
           setUserVote(data.userVote ?? 0);
           setComments(data.comments ?? []);
           setVersions(data.versions ?? []);
+          fetch(`/api/games/${encodeURIComponent(slug)}/play`, { method: 'POST' })
+            .then((r) => (r.ok ? (r.json() as Promise<{ plays?: number }>) : null))
+            .then((p) => {
+              if (typeof p?.plays === 'number') {
+                setGame((prev) => (prev ? { ...prev, plays: p.plays! } : prev));
+              }
+            })
+            .catch(() => {});
         }
       });
   }, [slug]);
@@ -1514,7 +1626,8 @@ function PlayPage({ slug, user }: { slug: string; user: User | null }) {
           </button>
           <span style={{ fontWeight: 700, fontSize: 18 }}>{game.title}</span>
           <span className="badge">v{game.version}</span>
-          <span className="muted">by {game.creator}</span>
+          <span className="badge">{game.category}</span>
+          <span className="muted">by {game.creator} · {game.plays} play{game.plays === 1 ? '' : 's'}</span>
         </div>
 
         <button className="btn btn-red" onClick={handleFullscreen}>
