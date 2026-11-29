@@ -55,8 +55,22 @@ type VersionRow = {
 
 const SESSION_COOKIE = 'session_id';
 const SESSION_TTL_DAYS = 30;
+const MAX_GAMES_PER_USER = 20;
+const MAX_VERSIONS_PER_GAME = 20;
 
 const app = new Hono<{ Bindings: Bindings }>();
+
+app.use('/api/*', async (c, next) => {
+  const method = c.req.method;
+  if (method === 'POST' || method === 'PATCH' || method === 'DELETE') {
+    const origin = c.req.header('Origin');
+    const expectedOrigin = new URL(c.req.url).origin;
+    if (origin && origin !== expectedOrigin) {
+      return c.json({ error: 'Forbidden' }, 403);
+    }
+  }
+  await next();
+});
 
 const MIME_TYPES: Record<string, string> = {
   '.html': 'text/html; charset=utf-8',
@@ -169,6 +183,10 @@ async function createSession(c: Context<{ Bindings: Bindings }>, userId: number)
     .bind(sessionId, userId, expiresAt)
     .run();
 
+  if (Math.random() < 0.1) {
+    await c.env.DB.prepare("DELETE FROM sessions WHERE expires_at <= datetime('now')").run();
+  }
+
   const isHttps = new URL(c.req.url).protocol === 'https:';
   setCookie(c, SESSION_COOKIE, sessionId, {
     httpOnly: true,
@@ -230,6 +248,9 @@ async function checkRateLimit(
       { 'Retry-After': String(retryAfter) }
     );
   }
+  if (Math.random() < 0.05) {
+    await c.env.DB.prepare('DELETE FROM rate_limits WHERE reset_at < ?').bind(now - 3600).run();
+  }
   return null;
 }
 
@@ -262,6 +283,13 @@ async function verifyTurnstile(
   }
 }
 
+function isAllowedGameFile(filename: string): boolean {
+  const lower = filename.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  if (dot === -1) return false;
+  return Boolean(MIME_TYPES[lower.slice(dot)]);
+}
+
 async function uploadGameBundle(
   formData: FormData,
   r2Prefix: string,
@@ -291,6 +319,9 @@ async function uploadGameBundle(
     if (!relPath) {
       return { ok: false, error: 'Invalid file path.' };
     }
+    if (!isAllowedGameFile(relPath)) {
+      return { ok: false, error: `Unsupported file type: ${relPath}` };
+    }
     entries.push({ path: relPath, file });
   }
 
@@ -303,26 +334,65 @@ async function uploadGameBundle(
     return { ok: false, error: 'Your upload must include an index.html file.' };
   }
 
-  await Promise.all(
-    entries.map(async ({ path, file }) => {
-      const buffer = await file.arrayBuffer();
-      await bucket.put(`${r2Prefix}/${path}`, buffer, {
-        httpMetadata: {
-          contentType: getMimeType(path),
-        },
-      });
-    })
-  );
+  const BATCH_SIZE = 10;
+  for (let i = 0; i < entries.length; i += BATCH_SIZE) {
+    const batch = entries.slice(i, i + BATCH_SIZE);
+    await Promise.all(
+      batch.map(async ({ path, file }) => {
+        const buffer = await file.arrayBuffer();
+        await bucket.put(`${r2Prefix}/${path}`, buffer, {
+          httpMetadata: {
+            contentType: getMimeType(path),
+          },
+        });
+      })
+    );
+  }
 
   return { ok: true };
 }
 
-const THUMB_EXTS: Record<string, string> = {
-  'image/png': 'png',
-  'image/jpeg': 'jpg',
-  'image/webp': 'webp',
-  'image/gif': 'gif',
-};
+function detectImageMime(bytes: Uint8Array): { mime: string; ext: string } | null {
+  if (
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return { mime: 'image/png', ext: 'png' };
+  }
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: 'image/jpeg', ext: 'jpg' };
+  }
+  if (
+    bytes.length >= 6 &&
+    bytes[0] === 0x47 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x38
+  ) {
+    return { mime: 'image/gif', ext: 'gif' };
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return { mime: 'image/webp', ext: 'webp' };
+  }
+  return null;
+}
 
 async function uploadThumbnail(
   file: File,
@@ -332,13 +402,14 @@ async function uploadThumbnail(
   if (file.size > 2 * 1024 * 1024) {
     return { ok: false, error: 'Thumbnail must be under 2 MB.' };
   }
-  const ext = THUMB_EXTS[file.type];
-  if (!ext) {
-    return { ok: false, error: 'Thumbnail must be PNG, JPG, WebP, or GIF.' };
+  const buffer = await file.arrayBuffer();
+  const detected = detectImageMime(new Uint8Array(buffer));
+  if (!detected) {
+    return { ok: false, error: 'Thumbnail must be a valid PNG, JPG, WebP, or GIF image.' };
   }
-  const key = `thumbnails/${slug}-${crypto.randomUUID().slice(0, 6)}.${ext}`;
-  await bucket.put(key, await file.arrayBuffer(), {
-    httpMetadata: { contentType: file.type },
+  const key = `thumbnails/${slug}-${crypto.randomUUID().slice(0, 6)}.${detected.ext}`;
+  await bucket.put(key, buffer, {
+    httpMetadata: { contentType: detected.mime },
   });
   return { ok: true, key };
 }
@@ -536,6 +607,15 @@ app.post('/api/games', async (c) => {
   const limited = await checkRateLimit(c, `publish:${user.id}:${getClientIp(c)}`, 10, 3600);
   if (limited) return limited;
 
+  const countRow = await c.env.DB.prepare(
+    'SELECT COUNT(*) AS cnt FROM games WHERE user_id = ?'
+  )
+    .bind(user.id)
+    .first<{ cnt: number }>();
+  if ((countRow?.cnt ?? 0) >= MAX_GAMES_PER_USER) {
+    return c.json({ error: `Game limit reached (max ${MAX_GAMES_PER_USER} games per account).` }, 403);
+  }
+
   const formData = await c.req.formData();
   if (!(await verifyTurnstile(c, formData.get('turnstileToken')))) {
     return c.json({ error: 'Bot verification failed. Please try again.' }, 403);
@@ -590,6 +670,9 @@ app.post('/api/games/:slug/versions', async (c) => {
     return c.json({ error: 'Please log in to update a game.' }, 401);
   }
 
+  const limited = await checkRateLimit(c, `version:${user.id}`, 20, 3600);
+  if (limited) return limited;
+
   const slug = c.req.param('slug');
   const game = await c.env.DB.prepare(
     'SELECT id, user_id, version FROM games WHERE slug = ?'
@@ -607,6 +690,9 @@ app.post('/api/games/:slug/versions', async (c) => {
   const formData = await c.req.formData();
   const notes = String(formData.get('notes') ?? '').trim().slice(0, 200) || 'Update';
   const nextVersion = (game.version || 1) + 1;
+  if (nextVersion > MAX_VERSIONS_PER_GAME) {
+    return c.json({ error: `Version limit reached (max ${MAX_VERSIONS_PER_GAME} versions per game).` }, 403);
+  }
 
   const uploadRes = await uploadGameBundle(
     formData,
@@ -687,6 +773,9 @@ app.post('/api/games/:slug/thumbnail', async (c) => {
     return c.json({ error: 'Please log in to update thumbnail.' }, 401);
   }
 
+  const limited = await checkRateLimit(c, `thumb:${user.id}`, 20, 3600);
+  if (limited) return limited;
+
   const slug = c.req.param('slug');
   const game = await c.env.DB.prepare(
     'SELECT id, user_id, thumbnail_key FROM games WHERE slug = ?'
@@ -746,6 +835,8 @@ app.get('/api/thumbnails/:slug', async (c) => {
 
   const headers = new Headers();
   headers.set('Content-Type', object.httpMetadata?.contentType || 'image/png');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Content-Security-Policy', "default-src 'none'");
   headers.set('Cache-Control', 'public, max-age=86400');
   return new Response(object.body, { headers });
 });
@@ -755,6 +846,9 @@ app.get('/api/games/:slug/download', async (c) => {
   if (!user) {
     return c.json({ error: 'Unauthorized' }, 401);
   }
+
+  const limited = await checkRateLimit(c, `download:${user.id}`, 30, 3600);
+  if (limited) return limited;
 
   const slug = c.req.param('slug');
   const game = await c.env.DB.prepare(
@@ -1010,6 +1104,10 @@ app.get('/sandbox/:slug/*', async (c) => {
   headers.set(
     'Content-Type',
     object.httpMetadata?.contentType || getMimeType(subPath)
+  );
+  headers.set(
+    'Content-Security-Policy',
+    "sandbox allow-scripts allow-pointer-lock allow-modals; frame-ancestors 'self'"
   );
   headers.set('Access-Control-Allow-Origin', '*');
   headers.set('X-Content-Type-Options', 'nosniff');

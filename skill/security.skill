@@ -1,0 +1,45 @@
+---
+name: games-on-web-security
+description: Security rules, implemented protections, and hardening checklist for Games On Web (Cloudflare Workers + D1 + R2).
+---
+
+# Games On Web — Security Skill
+
+Follow these security rules whenever modifying authentication, file uploads, game sandboxing, or API endpoints in this repository.
+
+## 1. Game Execution Sandboxing
+- **Iframe Isolation:** Always render uploaded games inside `<iframe sandbox="allow-scripts allow-pointer-lock allow-modals">` **without** `allow-same-origin`. This gives every game an opaque `null` origin so uploaded JS cannot access `document.cookie`, `localStorage`, or authenticated `/api/*` endpoints.
+- **CORS on Sandbox Assets:** `/sandbox/:slug/*` sets `Access-Control-Allow-Origin: *` so `null`-origin iframes can fetch their own relative assets, alongside `X-Content-Type-Options: nosniff`.
+- **Path Traversal Prevention:** Always pass user-supplied or zip-extracted file paths through `normalizePath()` (strips leading slashes, rejects `..` and null bytes).
+
+## 2. Authentication & Sessions
+- **Password Hashing:** Hash passwords with Web Crypto `PBKDF2` (SHA-256, `100_000` iterations, random 16-byte salt) and verify with constant-time byte comparison. Never store plaintext passwords.
+- **Session Cookies:** Issue 32-byte random hex session tokens stored in D1 (`sessions` table, 30-day expiry) with `httpOnly: true`, `sameSite: 'Lax'`, `path: '/'`, and `secure: true` on HTTPS.
+- **Authorization:** Every mutating or private game endpoint (`PATCH`, `DELETE`, `POST .../versions`, `POST .../thumbnail`, `GET .../download`) must call `getSessionUser(c)` and verify `game.user_id === user.id`.
+
+## 3. Rate Limiting (D1 `rate_limits` Table)
+Atomic sliding-window counters per IP (`CF-Connecting-IP`) and/or `user.id`, returning `429 Too Many Requests` with `Retry-After`:
+- `POST /api/auth/signup`: 10 requests / 15 min per IP
+- `POST /api/auth/login`: 10 requests / 15 min per IP
+- `POST /api/games`: 10 uploads / 1 hour per user + IP
+- `POST /api/games/:slug/comments`: 20 comments / 10 min per user
+- `POST /api/games/:slug/vote`: 60 votes / 5 min per user
+
+## 4. Bot Protection (Cloudflare Turnstile)
+- When `TURNSTILE_SECRET` and `TURNSTILE_SITE_KEY` are configured, `verifyTurnstile()` calls `https://challenges.cloudflare.com/turnstile/v0/siteverify` (fail-closed) on:
+  - `POST /api/auth/signup`
+  - `POST /api/auth/login`
+  - `POST /api/games`
+
+## 5. Upload Limits & Cleanup
+- Game bundles: max 100 files, max 25 MB total, must include `index.html`.
+- Thumbnails: max 2 MB, restricted to `image/png`, `image/jpeg`, `image/webp`, `image/gif`.
+- On `DELETE /api/games/:slug` or thumbnail replacement, delete old R2 objects so orphaned files do not accumulate.
+
+## 6. Pending Hardening Checklist
+When hardening further before large-scale public traffic:
+1. **Direct `/sandbox/*` Protection:** Add `Content-Security-Policy: sandbox allow-scripts allow-pointer-lock allow-modals; frame-ancestors 'self'` on `/sandbox/*` responses (or serve `/sandbox/*` from a separate domain).
+2. **Strict Upload Validation:** Enforce an explicit file-extension allowlist inside `uploadGameBundle()` and magic-byte verification inside `uploadThumbnail()`.
+3. **App Security Headers & CSRF Defense:** Add `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: strict-origin-when-cross-origin`, and `Origin` checks on mutating routes.
+4. **Moderation:** Add a `status` flag on `games` and a report endpoint for taking down abusive or infringing uploads.
+
